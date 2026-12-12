@@ -1,0 +1,39 @@
+{
+  "indexes": [
+    {
+      "collectionGroup": "sensorReadings",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {"fieldPath":"userId","order":"ASCENDING"},
+        {"fieldPath":"timestamp","order":"DESCENDING"}
+      ]
+    },
+    {
+      "collectionGroup":"sensorReadings",
+      "queryScope":"COLLECTION",
+      "fields":[
+        {"fieldPath":"userId","order":"ASCENDING"},
+        {"fieldPath":"moduleId","order":"ASCENDING"},
+        {"fieldPath":"timestamp","order":"DESCENDING"}
+      ]
+    },
+    {
+      "collectionGroup":"sensorReadings",
+      "queryScope":"COLLECTION",
+      "fields":[
+        {"fieldPath":"userId","order":"ASCENDING"},
+        {"fieldPath":"locationId","order":"ASCENDING"},
+        {"fieldPath":"timestamp","order":"DESCENDING"}
+      ]
+    },
+    {
+      "collectionGroup":"modules",
+      "queryScope":"COLLECTION",
+      "fields":[
+        {"fieldPath":"status","order":"ASCENDING"},
+        {"fieldPath":"lastSeenAt","order":"ASCENDING"}
+      ]
+    }
+  ],
+  "fieldOverrides":[]
+}

@@ -1,0 +1,128 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function owner(data) {
+      return signedIn()
+        && data != null
+        && data.keys().hasAny(['userId'])
+        && data.userId is string
+        && data.userId == request.auth.uid;
+    }
+    function ownsLocation(locationId) {
+      return locationId is string
+        && exists(/databases/$(database)/documents/locations/$(locationId))
+        && get(/databases/$(database)/documents/locations/$(locationId)).data.userId == request.auth.uid
+        && get(/databases/$(database)/documents/locations/$(locationId)).data.archived != true;
+    }
+    function validLocation(data) {
+      return data.keys().hasAll([
+          'name', 'address', 'latitude', 'longitude', 'userId',
+          'status', 'createdAt', 'updatedAt', 'archived'
+        ])
+        && data.keys().hasOnly([
+          'name', 'address', 'latitude', 'longitude', 'userId',
+          'status', 'createdAt', 'updatedAt', 'archived'
+        ])
+        && data.name is string
+        && data.name.size() > 0
+        && data.name.size() <= 120
+        && data.address is string
+        && data.address.size() <= 500
+        && (data.latitude == null || (data.latitude is number && data.latitude >= -90 && data.latitude <= 90))
+        && (data.longitude == null || (data.longitude is number && data.longitude >= -180 && data.longitude <= 180))
+        && data.userId is string
+        && data.status in ['Normal', 'Warning']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp
+        && data.archived is bool;
+    }
+    function validModule(data) {
+      return data.keys().hasAll([
+          'name', 'deviceId', 'locationId', 'hardwareVersion', 'sensors',
+          'description', 'userId', 'status', 'lastSeen', 'createdAt',
+          'updatedAt', 'archived'
+        ])
+        && data.keys().hasOnly([
+          'name', 'deviceId', 'locationId', 'hardwareVersion', 'sensors',
+          'description', 'userId', 'status', 'lastSeen', 'createdAt',
+          'updatedAt', 'archived', 'disabled', 'lastSeenAt'
+        ])
+        && data.name is string
+        && data.name.size() > 0
+        && data.name.size() <= 120
+        && data.deviceId is string
+        && data.deviceId.size() > 0
+        && data.deviceId.size() <= 80
+        && data.locationId is string
+        && data.hardwareVersion is string
+        && data.hardwareVersion.size() <= 80
+        && data.sensors is list
+        && data.sensors.size() <= 5
+        && data.sensors.hasOnly(['DHT22', 'MQ-7', 'MQ-9', 'PMS5003', 'PMS7003'])
+        && data.description is string
+        && data.description.size() <= 1000
+        && data.userId is string
+        && data.status in ['never_connected', 'never', 'online', 'offline', 'warning', 'disabled']
+        && (data.lastSeen == null || data.lastSeen is string || data.lastSeen is timestamp)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp
+        && data.archived is bool
+        && (!data.keys().hasAny(['disabled']) || data.disabled is bool)
+        && (!data.keys().hasAny(['lastSeenAt']) || data.lastSeenAt == null || data.lastSeenAt is timestamp);
+    }
+
+    match /users/{userId} {
+      allow read, write: if signedIn() && request.auth.uid == userId;
+    }
+    match /locations/{locationId} {
+      allow create: if signedIn()
+        && request.resource.data.userId == request.auth.uid
+        && validLocation(request.resource.data)
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+      allow read, delete: if owner(resource.data);
+      allow update: if owner(resource.data)
+        && request.resource.data.userId == resource.data.userId
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.updatedAt == request.time
+        && validLocation(request.resource.data);
+    }
+    match /modules/{moduleId} {
+      allow create: if signedIn()
+        && request.resource.data.userId == request.auth.uid
+        && ownsLocation(request.resource.data.locationId)
+        && validModule(request.resource.data)
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+      allow read, delete: if owner(resource.data);
+      allow update: if owner(resource.data)
+        && request.resource.data.userId == resource.data.userId
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.updatedAt == request.time
+        && ownsLocation(request.resource.data.locationId)
+        && validModule(request.resource.data);
+    }
+    match /sensorReadings/{readingId} {
+      allow read: if signedIn() && resource.data.userId == request.auth.uid;
+      allow create, update, delete: if false;
+    }
+    match /reports/{reportId} {
+      allow create: if signedIn() && request.resource.data.userId == request.auth.uid;
+      allow read, update, delete: if owner(resource.data);
+    }
+    match /alerts/{alertId} {
+      allow read, update: if signedIn() && resource.data.userId == request.auth.uid;
+      allow create, delete: if false;
+    }
+    match /alertRules/{ruleId} {
+      allow read, write: if signedIn() && (
+        (resource == null && request.resource.data.userId == request.auth.uid) ||
+        owner(resource.data)
+      );
+    }
+    match /userPreferences/{userId} {
+      allow read, write: if signedIn() && request.auth.uid == userId;
+    }
+  }
+}

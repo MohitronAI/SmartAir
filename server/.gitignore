@@ -1,0 +1,11 @@
+.env
+.env.*
+!.env.example
+node_modules/
+*.log
+*service-account*.json
+*serviceAccount*.json
+*firebase-adminsdk*.json
+*credential*.json
+*credentials*.json
+*private-key*.json
