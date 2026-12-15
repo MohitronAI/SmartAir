@@ -5,6 +5,7 @@ const {
   getBucketStart,
   mergeMetricMaps
 } = require('./readingAggregates');
+const { recordFirestoreUsage } = require('./firestoreUsage');
 
 const MAX_RANGE_MS = 3650 * 24 * 60 * 60 * 1000;
 const RAW_PAGE_SIZE = 500;
@@ -66,6 +67,11 @@ async function readRawRange(moduleRef, start, end, resolution, bucketMap) {
     if (cursor) query = query.startAfter(cursor);
 
     const snapshot = await query.get();
+    recordFirestoreUsage({
+      documentReads: snapshot.size,
+      queryExecutions: 1,
+      operation: 'api.module_history.raw_readings'
+    });
     for (const doc of snapshot.docs) {
       const reading = doc.data();
       const timestamp = reading.timestamp?.toDate ? reading.timestamp.toDate() : reading.timestamp;
@@ -111,6 +117,11 @@ async function getModuleHistory(moduleRef, moduleData, range) {
       .where('bucketStart', '<', admin.Timestamp.fromMillis(fullEndMs))
       .orderBy('bucketStart', 'asc')
       .get();
+    recordFirestoreUsage({
+      documentReads: snapshot.size,
+      queryExecutions: 1,
+      operation: 'api.module_history.aggregates'
+    });
 
     for (const doc of snapshot.docs) {
       const data = doc.data();

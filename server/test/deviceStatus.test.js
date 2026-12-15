@@ -5,7 +5,8 @@ const {
   calculateDeviceStatus,
   getDeviceOfflineTimeoutMs,
   onDeviceStatusChange,
-  publishDeviceStatusChange
+  publishDeviceStatusChange,
+  timestampToMillis
 } = require('../services/deviceStatus');
 
 test('new modules remain never connected until a valid reading timestamp exists', () => {
@@ -13,10 +14,11 @@ test('new modules remain never connected until a valid reading timestamp exists'
   assert.equal(calculateDeviceStatus({ lastSeenAt: null }), 'never_connected');
 });
 
-test('a reading is online at the 60-second boundary and offline after it', () => {
+test('a reading is online through the six-minute boundary and offline after it', () => {
   const now = 1_000_000;
-  assert.equal(calculateDeviceStatus({ lastSeenAt: now - 60_000 }, now), 'online');
-  assert.equal(calculateDeviceStatus({ lastSeenAt: now - 60_001 }, now), 'offline');
+  assert.equal(DEFAULT_DEVICE_OFFLINE_TIMEOUT_MS, 360_000);
+  assert.equal(calculateDeviceStatus({ lastSeenAt: now - 360_000 }, now), 'online');
+  assert.equal(calculateDeviceStatus({ lastSeenAt: now - 360_001 }, now), 'offline');
 });
 
 test('the offline timeout uses backend configuration and validates invalid values', () => {
@@ -34,6 +36,13 @@ test('disabled modules remain disabled regardless of their last reading', () => 
 
 test('invalid last-seen timestamps fail closed as offline', () => {
   assert.equal(calculateDeviceStatus({ lastSeenAt: 'not-a-date' }), 'offline');
+});
+
+test('Firestore timestamp representations are normalized safely', () => {
+  assert.equal(timestampToMillis({_seconds: 1765756800, _nanoseconds: 0}), 1765756800000);
+  assert.equal(timestampToMillis({seconds: 1765756800, nanoseconds: 0}), 1765756800000);
+  assert.equal(timestampToMillis({unexpected: 'object'}), null);
+  assert.equal(timestampToMillis(null), null);
 });
 
 test('status transitions publish once and expose a removable event listener', () => {

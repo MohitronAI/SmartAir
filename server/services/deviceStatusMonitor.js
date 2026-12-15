@@ -5,8 +5,15 @@ const {
   publishDeviceStatusChange,
   timestampToMillis
 } = require('./deviceStatus');
+const { createAlertEvaluationJob } = require('./alertEngine');
+const { recordFirestoreUsage } = require('./firestoreUsage');
 
-async function reconcileDeviceModule(moduleRef, { ownerUid, now = Date.now() } = {}) {
+const DEVICE_STATUS_MONITOR_INTERVAL_MS = 60_000;
+
+async function reconcileDeviceModule(
+  moduleRef,
+  { ownerUid, now = Date.now(), operationLabel = 'worker.device_status.reconcile' } = {}
+) {
   let transition = null;
   const result = await admin.firestore.runTransaction(async transaction => {
     transition = null;
@@ -22,6 +29,13 @@ async function reconcileDeviceModule(moduleRef, { ownerUid, now = Date.now() } =
       transaction.update(moduleRef, {
         status,
         updatedAt: admin.FieldValue.serverTimestamp()
+      });
+      createAlertEvaluationJob(transaction, {
+        kind: 'status',
+        userId: module.userId,
+        moduleId: snapshot.id,
+        deviceStatus: status,
+        eventAt: admin.Timestamp.fromMillis(now)
       });
       transition = {
         moduleId: snapshot.id,
@@ -42,6 +56,12 @@ async function reconcileDeviceModule(moduleRef, { ownerUid, now = Date.now() } =
     };
   });
 
+  recordFirestoreUsage({
+    documentReads: 1,
+    documentWrites: result.transition ? 2 : 0,
+    backgroundWorkerOperations: operationLabel.startsWith('worker.') ? 1 : 0,
+    operation: operationLabel
+  });
   return { ...result, transition };
 }
 
@@ -53,6 +73,11 @@ async function reconcileExpiredDeviceStatuses(now = Date.now()) {
     .where('status', '==', 'online')
     .where('lastSeenAt', '<=', cutoff)
     .get();
+  recordFirestoreUsage({
+    documentReads: expiredModules.size,
+    queryExecutions: 1,
+    operation: 'worker.device_status.expired_query'
+  });
 
   let changed = 0;
   for (const snapshot of expiredModules.docs) {
@@ -66,8 +91,7 @@ async function reconcileExpiredDeviceStatuses(now = Date.now()) {
 }
 
 function startDeviceStatusMonitor({ onError = error => console.error('Device status monitor failed.', error) } = {}) {
-  const timeoutMs = getDeviceOfflineTimeoutMs();
-  const intervalMs = Math.max(1_000, Math.min(15_000, Math.floor(timeoutMs / 4)));
+  const intervalMs = DEVICE_STATUS_MONITOR_INTERVAL_MS;
   let running = false;
 
   const reconcile = async () => {
@@ -87,4 +111,9 @@ function startDeviceStatusMonitor({ onError = error => console.error('Device sta
   return () => clearInterval(interval);
 }
 
-module.exports = { reconcileDeviceModule, reconcileExpiredDeviceStatuses, startDeviceStatusMonitor };
+module.exports = {
+  DEVICE_STATUS_MONITOR_INTERVAL_MS,
+  reconcileDeviceModule,
+  reconcileExpiredDeviceStatuses,
+  startDeviceStatusMonitor
+};

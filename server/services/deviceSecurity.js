@@ -3,6 +3,9 @@ const crypto = require('node:crypto');
 const DEVICE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
 const SENSOR_FIELDS = new Set([
   'deviceId',
+  'uploadId',
+  'uploadGeneration',
+  'uploadSequence',
   'mq9Raw',
   'mq9Voltage',
   'mq7Raw',
@@ -151,6 +154,22 @@ function normalizeSensorPayload(payload) {
   return {
     readings,
     diagnostics,
+    uploadId: typeof payload.uploadId === 'string'
+      && payload.uploadId.length >= 16
+      && payload.uploadId.length <= 80
+      && /^[A-Za-z0-9._-]+$/.test(payload.uploadId)
+      ? payload.uploadId
+      : null,
+    uploadGeneration: Number.isSafeInteger(payload.uploadGeneration)
+      && payload.uploadGeneration >= 1
+      && payload.uploadGeneration <= 4_294_967_295
+      ? payload.uploadGeneration
+      : null,
+    uploadSequence: Number.isSafeInteger(payload.uploadSequence)
+      && payload.uploadSequence >= 1
+      && payload.uploadSequence <= 4_294_967_295
+      ? payload.uploadSequence
+      : null,
     hasValidSensorReading: Object.values(readings).some(Number.isFinite)
   };
 }
@@ -193,6 +212,42 @@ function getSensorPayloadValidationError(payload, headerDeviceId) {
 
   if (payload.deviceId !== headerDeviceId) {
     return { field: 'deviceId', reason: 'The payload device ID must match X-Device-ID.' };
+  }
+
+  if (
+    payload.uploadId !== undefined
+    && (
+      typeof payload.uploadId !== 'string'
+      || payload.uploadId.length < 16
+      || payload.uploadId.length > 80
+      || !/^[A-Za-z0-9._-]+$/.test(payload.uploadId)
+    )
+  ) {
+    return { field: 'uploadId', reason: 'uploadId must be a 16-80 character device upload identifier.' };
+  }
+  if (
+    payload.uploadGeneration !== undefined
+    && (
+      !Number.isSafeInteger(payload.uploadGeneration)
+      || payload.uploadGeneration < 1
+      || payload.uploadGeneration > 4_294_967_295
+    )
+  ) {
+    return { field: 'uploadGeneration', reason: 'uploadGeneration must be a positive 32-bit integer.' };
+  }
+
+  if (
+    payload.uploadSequence !== undefined
+    && (
+      !Number.isSafeInteger(payload.uploadSequence)
+      || payload.uploadSequence < 1
+      || payload.uploadSequence > 4_294_967_295
+    )
+  ) {
+    return {
+      field: 'uploadSequence',
+      reason: 'uploadSequence must be a positive 32-bit integer.'
+    };
   }
 
   if (payload.diagnostics !== undefined && !validateSensorDiagnostics(payload.diagnostics)) {

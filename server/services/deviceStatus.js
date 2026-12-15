@@ -1,6 +1,6 @@
 const { EventEmitter } = require('node:events');
 
-const DEFAULT_DEVICE_OFFLINE_TIMEOUT_MS = 60_000;
+const DEFAULT_DEVICE_OFFLINE_TIMEOUT_MS = 360_000;
 const statusEvents = new EventEmitter();
 
 function getDeviceOfflineTimeoutMs(value = process.env.DEVICE_OFFLINE_TIMEOUT_MS) {
@@ -20,6 +20,22 @@ function timestampToMillis(value) {
   }
   if (value instanceof Date) return Number.isFinite(value.getTime()) ? value.getTime() : null;
   if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  if (typeof value === 'object') {
+    const seconds = typeof value._seconds === 'number'
+      ? value._seconds
+      : typeof value.seconds === 'number'
+        ? value.seconds
+        : null;
+    if (seconds != null) {
+      const nanos = typeof value._nanoseconds === 'number'
+        ? value._nanoseconds
+        : typeof value.nanoseconds === 'number'
+          ? value.nanoseconds
+          : 0;
+      const millis = seconds * 1000 + Math.floor(nanos / 1_000_000);
+      return Number.isFinite(millis) ? millis : null;
+    }
+  }
   if (typeof value === 'string') {
     const millis = new Date(value).getTime();
     return Number.isFinite(millis) ? millis : null;

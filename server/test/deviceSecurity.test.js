@@ -111,6 +111,43 @@ test('accepts normal DHT22 values and rejects structurally invalid payloads', ()
   );
 });
 
+test('upload sequences are optional, positive and 32-bit bounded', () => {
+  assert.equal(validateSensorPayload({ ...validPayload, uploadSequence: 1 }, 'SMARTAIR-001'), null);
+  assert.match(
+    validateSensorPayload({ ...validPayload, uploadSequence: 0 }, 'SMARTAIR-001'),
+    /32-bit integer/
+  );
+  assert.match(
+    validateSensorPayload({ ...validPayload, uploadSequence: 4_294_967_296 }, 'SMARTAIR-001'),
+    /32-bit integer/
+  );
+  assert.match(
+    validateSensorPayload({ ...validPayload, uploadSequence: 1.5 }, 'SMARTAIR-001'),
+    /32-bit integer/
+  );
+});
+
+test('upload identities validate format and generation bounds', () => {
+  assert.equal(validateSensorPayload({
+    ...validPayload,
+    uploadId: 'SMARTAIR-001-1-1',
+    uploadGeneration: 1,
+    uploadSequence: 1
+  }, 'SMARTAIR-001'), null);
+  assert.match(validateSensorPayload({
+    ...validPayload,
+    uploadId: 'bad',
+    uploadGeneration: 1,
+    uploadSequence: 1
+  }, 'SMARTAIR-001'), /uploadId/);
+  assert.match(validateSensorPayload({
+    ...validPayload,
+    uploadId: 'SMARTAIR-001-1-1',
+    uploadGeneration: 4_294_967_296,
+    uploadSequence: 1
+  }, 'SMARTAIR-001'), /uploadGeneration/);
+});
+
 test('firmware-shaped JSON accepts partial sensor values and complete diagnostics', () => {
   const diagnostics = validDiagnostics();
   diagnostics.health.mq7 = 'unknown';

@@ -18,7 +18,10 @@ if (!emulatorEnabled) {
   const admin = require('../config/firebase');
   const app = require('../server');
   const { backfill } = require('../scripts/backfillReadingAggregates');
-  const { onDeviceStatusChange } = require('../services/deviceStatus');
+  const {
+    DEFAULT_DEVICE_OFFLINE_TIMEOUT_MS,
+    onDeviceStatusChange
+  } = require('../services/deviceStatus');
   const { reconcileExpiredDeviceStatuses } = require('../services/deviceStatusMonitor');
   const authEmulator = `http://${process.env.FIREBASE_AUTH_EMULATOR_HOST}`;
 
@@ -211,7 +214,13 @@ if (!emulatorEnabled) {
         assert.equal(denied.response.status,404);
         const config=await request(baseUrl,'/api/device-status-config',{token:owner.token});
         assert.equal(config.response.status,200);
-        assert.equal(config.data.offlineTimeoutMs,60_000);
+        assert.equal(config.data.offlineTimeoutMs,DEFAULT_DEVICE_OFFLINE_TIMEOUT_MS);
+        const usage=await request(baseUrl,'/api/firestore-usage-estimate',{token:owner.token});
+        assert.equal(usage.response.status,200);
+        assert.equal(usage.data.estimateOnly,true);
+        assert.equal(usage.data.notFirebaseBillingMetrics,true);
+        const deniedUsage=await request(baseUrl,'/api/firestore-usage-estimate');
+        assert.equal(deniedUsage.response.status,401);
       });
 
       await t.test('existing Firebase user authentication remains required', async () => {
@@ -310,7 +319,7 @@ if (!emulatorEnabled) {
       });
 
       await t.test('uploads without any valid sensor value or diagnostics are rejected', async () => {
-        const staleTimestamp=admin.Timestamp.fromMillis(Date.now()-120_000);
+        const staleTimestamp=admin.Timestamp.fromMillis(Date.now()-DEFAULT_DEVICE_OFFLINE_TIMEOUT_MS-1);
         const originalUpdatedAt=admin.Timestamp.fromMillis(Date.now()-180_000);
         await ownerModule.update({status:'online',lastSeenAt:staleTimestamp,updatedAt:originalUpdatedAt});
         const invalid = await request(baseUrl, '/api/device/readings', {
@@ -337,12 +346,15 @@ if (!emulatorEnabled) {
         const unsubscribe=onDeviceStatusChange(event=>events.push(event));
         const changed=await reconcileExpiredDeviceStatuses();
         const first=await request(baseUrl,`/api/modules/${ownerModule.id}/status`,{token:owner.token});
+        const statusUpdatedAt=(await ownerModule.get()).data().updatedAt.toMillis();
         const second=await request(baseUrl,`/api/modules/${ownerModule.id}/status`,{token:owner.token});
+        const unchangedUpdatedAt=(await ownerModule.get()).data().updatedAt.toMillis();
         unsubscribe();
         assert.equal(changed,1);
         assert.equal(first.response.status,200);
         assert.equal(first.data.status,'offline');
         assert.equal(second.data.status,'offline');
+        assert.equal(unchangedUpdatedAt,statusUpdatedAt);
         assert.equal(events.length,1);
         assert.equal(events[0].eventType,'device_offline');
 
