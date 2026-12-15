@@ -112,14 +112,10 @@ service cloud.firestore {
       allow read, update, delete: if owner(resource.data);
     }
     match /alerts/{alertId} {
-      allow read, update: if signedIn() && resource.data.userId == request.auth.uid;
-      allow create, delete: if false;
+      allow read, write: if false;
     }
     match /alertRules/{ruleId} {
-      allow read, write: if signedIn() && (
-        (resource == null && request.resource.data.userId == request.auth.uid) ||
-        owner(resource.data)
-      );
+      allow read, write: if false;
     }
     match /userPreferences/{userId} {
       allow read, write: if signedIn() && request.auth.uid == userId;

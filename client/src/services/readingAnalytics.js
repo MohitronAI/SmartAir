@@ -6,8 +6,10 @@ const COLORS = ['#ef8c52', '#3975cf', '#7c64cc', '#37a58d', '#d45478', '#778497'
 export const SENSOR_PARAMETERS = {
   temperature: { field: 'temperature', name: 'Temperature', unit: '°C', available: true },
   humidity: { field: 'humidity', name: 'Humidity', unit: '%', available: true },
-  mq7: { field: 'mq7Raw', name: 'MQ-7 raw reading', unit: 'raw counts', available: true },
-  mq9: { field: 'mq9Raw', name: 'MQ-9 raw reading', unit: 'raw counts', available: true },
+  mq7: { field: 'mq7Raw', name: 'MQ-7 CO-related sensor response', unit: 'raw counts · uncalibrated', available: true },
+  mq7Voltage: { field: 'mq7Voltage', name: 'MQ-7 sensor voltage', unit: 'V · uncalibrated', available: true },
+  mq9: { field: 'mq9Raw', name: 'MQ-9 combustible-gas-related sensor response', unit: 'raw counts · uncalibrated', available: true },
+  mq9Voltage: { field: 'mq9Voltage', name: 'MQ-9 sensor voltage', unit: 'V · uncalibrated', available: true },
   pm1: { field: null, name: 'PM1.0', unit: 'µg/m³', available: false },
   pm25: { field: null, name: 'PM2.5', unit: 'µg/m³', available: false },
   pm10: { field: null, name: 'PM10', unit: 'µg/m³', available: false }
@@ -66,6 +68,12 @@ export function filterModules(modules, scopeType, scopeId) {
 function timestampValue(value) {
   if (value == null || value === '') return NaN;
   if (typeof value === 'number') return value;
+  if (typeof value === 'object') {
+    if (typeof value.toMillis === 'function') return value.toMillis();
+    if (typeof value.toDate === 'function') return value.toDate().getTime();
+    if (typeof value._seconds === 'number') return value._seconds * 1000 + Math.floor((value._nanoseconds || 0) / 1_000_000);
+    if (typeof value.seconds === 'number') return value.seconds * 1000 + Math.floor((value.nanoseconds || 0) / 1_000_000);
+  }
   if (value?.toDate) return value.toDate().getTime();
   const parsed = new Date(value).getTime();
   return Number.isFinite(parsed) ? parsed : NaN;

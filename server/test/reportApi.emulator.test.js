@@ -137,6 +137,13 @@ if (!emulatorEnabled) {
       assert.equal(report.data().providerModel, 'test-gemini-model');
       assert.equal(report.data().measured.dataQuality.readingCount, 1);
 
+      const historyResponse = await originalFetch(`${baseUrl}/api/reports?limit=10`, {
+        headers: { Authorization: `Bearer ${owner.token}` }
+      });
+      assert.equal(historyResponse.status, 200);
+      const history = await historyResponse.json();
+      assert.ok(history.reports.some(item => item.id === result.report.id));
+
       const duplicateResponse = await originalFetch(`${baseUrl}/api/reports/generate`, {
         method: 'POST',
         headers: {

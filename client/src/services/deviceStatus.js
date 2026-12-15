@@ -1,4 +1,4 @@
-export const DEFAULT_DEVICE_OFFLINE_TIMEOUT_MS = 60_000;
+export const DEFAULT_DEVICE_OFFLINE_TIMEOUT_MS = 360_000;
 
 export function timestampToMillis(value) {
   if (value == null) return null;

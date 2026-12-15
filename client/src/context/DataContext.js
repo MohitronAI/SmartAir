@@ -57,7 +57,7 @@ export function DataProvider({children}){
       }).catch(configError=>{
         if(active){
           setOfflineTimeoutMs(DEFAULT_DEVICE_OFFLINE_TIMEOUT_MS);
-          setStatusConfigError(`Device status configuration is unavailable; using the 60-second default. ${configError.message}`);
+          setStatusConfigError(`Device status configuration is unavailable; using the 360-second default. ${configError.message}`);
         }
       });
     }

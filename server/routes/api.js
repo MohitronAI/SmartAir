@@ -19,6 +19,7 @@ const {
   ReportQuotaError,
   ReportReservationLostError
 }=require('../services/reportGenerationQuota');
+const {getReportHistoryErrorDetails}=require('../services/reportHistoryErrors');
 const alertsApi=require('./alerts');
 
 const router=express.Router();
@@ -70,7 +71,9 @@ router.get('/reports',async(req,res)=>{
       nextCursor:hasMore?pageDocs[pageDocs.length-1].id:null
     });
   }catch(error){
-    if(error?.code===9)return res.status(500).json({error:'Report history query requires a Firestore index.'});
+    const details=getReportHistoryErrorDetails(error);
+    console.error('[reports] history query failed',details);
+    if(details.missingIndex)return res.status(500).json({error:'Report history query requires a Firestore index.'});
     return res.status(500).json({error:'Unable to load report history.'});
   }
 });

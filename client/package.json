@@ -4,8 +4,11 @@
   "private": true,
   "dependencies": {
     "bootstrap": "^5.3.3",
+    "dompurify": "^3.2.6",
     "firebase": "^13.4.0",
+    "jspdf": "^4.2.1",
     "lucide-react": "^0.468.0",
+    "marked": "^4.3.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "react-router-dom": "^6.28.1",
@@ -14,6 +17,7 @@
   },
   "scripts": {
     "start": "react-scripts start",
+    "start:emulator": "node -e \"require('dotenv').config({ path: '.env.emulator', override: true }); require('./node_modules/react-scripts/scripts/start')\"",
     "build": "react-scripts build",
     "test": "react-scripts test --watchAll=false",
     "test:firebase:emulator": "cd .. && firebase emulators:exec --config firebase-emulator.json --project demo-smartair --only auth,firestore \"node client/scripts/firebase-emulator.integration.cjs\""
@@ -32,6 +36,7 @@
   },
   "devDependencies": {
     "@testing-library/jest-dom": "^8.0.0",
-    "@testing-library/react": "^16.3.3"
+    "@testing-library/react": "^16.3.3",
+    "dotenv": "^10.0.0"
   }
 }

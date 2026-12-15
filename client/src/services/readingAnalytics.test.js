@@ -3,7 +3,8 @@ import {
   filterModules,
   formatHistoryAxisTick,
   formatReadingTimestamp,
-  getHistoryRange
+  getHistoryRange,
+  SENSOR_PARAMETERS
 } from './readingAnalytics';
 
 const range = {
@@ -88,6 +89,27 @@ test('history view calculates weighted stats and keeps module series separate', 
   expect(view.chartData[2]).toMatchObject({ series0: null, series1: null });
 });
 
+test('Firestore Timestamp and serialized timestamp formats have readable fallbacks', () => {
+  expect(formatReadingTimestamp({_seconds: 1765756800, _nanoseconds: 0}))
+    .not.toBe('Not available');
+  expect(formatReadingTimestamp({seconds: 1765756800, nanoseconds: 0}))
+    .not.toBe('Not available');
+  expect(formatReadingTimestamp('2026-12-15T00:00:00.000Z'))
+    .not.toBe('Not available');
+  expect(formatReadingTimestamp({unexpected: 'object'})).toBe('Not available');
+  expect(formatReadingTimestamp(null)).toBe('Not available');
+});
+
+test('MQ sensor parameters remain uncalibrated scientific responses', () => {
+  expect(SENSOR_PARAMETERS.mq7.name).toContain('CO-related');
+  expect(SENSOR_PARAMETERS.mq7.name).not.toMatch(/ppm/i);
+  expect(SENSOR_PARAMETERS.mq7.unit).toContain('uncalibrated');
+  expect(SENSOR_PARAMETERS.mq9.name).toContain('combustible-gas-related');
+  expect(SENSOR_PARAMETERS.mq9.name).not.toMatch(/methane/i);
+  expect(SENSOR_PARAMETERS.mq7Voltage.field).toBe('mq7Voltage');
+  expect(SENSOR_PARAMETERS.mq9Voltage.field).toBe('mq9Voltage');
+});
+
 test('missing sensors and empty ranges produce no fabricated readings', () => {
   const noReadings = buildHistoryView([{
     module: { id: 'm1', name: 'Unmeasured' },
@@ -108,7 +130,9 @@ test('all installed sensor metrics map to numeric chronological chart points', (
     ['temperature','temperature',22.4],
     ['humidity','humidity',61.2],
     ['mq7','mq7Raw',1430],
-    ['mq9','mq9Raw',1760]
+    ['mq7Voltage','mq7Voltage',0.578],
+    ['mq9','mq9Raw',1760],
+    ['mq9Voltage','mq9Voltage',0.692]
   ];
 
   for(const [parameter,field,value] of cases){

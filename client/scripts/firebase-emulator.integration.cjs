@@ -46,6 +46,8 @@ const accounts = [
 const locationRef = doc(db, 'locations', `integration-location-${suffix}`);
 const invalidLocationRef = doc(db, 'locations', `invalid-location-${suffix}`);
 const moduleRef = doc(db, 'modules', `integration-module-${suffix}`);
+const alertRef = doc(db, 'alerts', `integration-alert-${suffix}`);
+const alertRuleRef = doc(db, 'alertRules', `integration-alert-rule-${suffix}`);
 const results = [];
 let locationDocExists = false;
 let moduleDocExists = false;
@@ -208,6 +210,15 @@ async function main() {
     assert.equal(snapshot.data().userId, ownerUid);
   });
   if (!moduleUpdated) return;
+
+  await check('deny direct client access to generated alerts and rules', async () => {
+    await assert.rejects(getDoc(alertRef), error => error.code === 'permission-denied');
+    await assert.rejects(getDoc(alertRuleRef), error => error.code === 'permission-denied');
+    await assert.rejects(setDoc(alertRuleRef, {
+      userId: ownerUid,
+      enabled: true
+    }), error => error.code === 'permission-denied');
+  });
 
   const otherCreated = await check('create second normal Auth account for isolation checks', async () => {
     const credential = await createUserWithEmailAndPassword(auth, accounts[1].email, accounts[1].password);

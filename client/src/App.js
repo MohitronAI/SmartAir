@@ -1,24 +1,40 @@
-import React, { useEffect, useState } from 'react';
+import React, { createContext, useContext, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { BrowserRouter, Navigate, NavLink, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import {
   Activity, AlertTriangle, BarChart3, Bell, ChevronDown, Cpu, FileText, Gauge, LayoutDashboard,
-  MapPin, Menu, Moon, Plus, Search, Settings as SettingsIcon, Sun, Thermometer, Droplets, Wind, X, Eye, EyeOff
+  MapPin, Menu, Moon, Plus, RefreshCw, Search, Settings as SettingsIcon, Sun, Thermometer, Droplets, Wind, X, Eye, EyeOff
 } from 'lucide-react';
 import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Legend } from 'recharts';
+import DOMPurify from 'dompurify';
+import { marked } from 'marked';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { DataProvider, useData } from './context/DataContext';
 import DeviceProvisioning from './components/DeviceProvisioning';
-import { getModuleHistory, getModuleReadings, getModuleReadingsInRange } from './services/backendApi';
+import { LATEST_READING_POLL_INTERVAL_MS, useLatestReadingPolling, usePollingTask } from './hooks/useLatestReadingPolling';
+import { useFirestoreUsagePolicy } from './hooks/useFirestoreUsagePolicy';
+import './Alerts.css';
 import {
-  createUserAlertRule,
-  markUserAlertRead,
+  acknowledgeAlert,
+  archiveAlertRule,
+  createAlertRule,
+  getAlertSummary,
+  getFirestoreUsageEstimate,
+  getModuleHistory,
+  getModuleReadings,
+  getModuleReadingsInRange,
+  getReports,
+  generateReport,
+  listAlerts,
+  listAlertRules,
+  markAlertRead,
+  resolveAlert,
+  updateAlertRule
+} from './services/backendApi';
+import {
   saveUserPreferences,
-  subscribeUserAlerts,
-  subscribeUserAlertRules,
   subscribeUserPreferences,
-  subscribeUserReports,
-  updateUserAlertRule
+  subscribeUserReports
 } from './services/firestoreService';
 import {
   buildHistoryView,
@@ -39,6 +55,8 @@ const navItems = [
   ['Alerts', '/alerts', AlertTriangle],
   ['Settings', '/settings', SettingsIcon]
 ];
+const AlertNotificationContext = createContext(() => {});
+const SERVER_USAGE_ESTIMATE_REFRESH_INTERVAL_MS = 5 * 60_000;
 
 function Modal({ open, onClose, title, subtitle, children, className = '', footer }) {
   useEffect(() => {
@@ -84,10 +102,26 @@ function Shell({ children }) {
   const location = useLocation();
   const navigate = useNavigate();
   const {error,loading,statusConfigError}=useData();
-  const {user,logout}=useAuth();
+  const {user,logout,firebaseConfigured}=useAuth();
+  const [unreadAlertCount,setUnreadAlertCount]=useState(null);
   const title = navItems.find(([, path]) => path === location.pathname)?.[0] || 'SmartAir';
   const setTheme = value => { setDark(value); localStorage.setItem('smartair_theme', value ? 'dark' : 'light'); };
   useEffect(() => { const sync=e=>setDark(e.detail==='dark');window.addEventListener('smartair-theme-change',sync);return()=>window.removeEventListener('smartair-theme-change',sync)},[]);
+  usePollingTask(async({signal,isActive})=>{
+    if(!firebaseConfigured||!user){if(isActive())setUnreadAlertCount(null);return}
+    try{
+      const summary=await getAlertSummary(user,{signal});
+      if(isActive())setUnreadAlertCount(summary.unread);
+    }catch(error){
+      if(error?.name!=='AbortError'&&isActive()){
+        setUnreadAlertCount(null);
+        console.error('Unable to refresh alert notification count.',error);
+      }
+    }
+  },`${firebaseConfigured}:${user?.uid||''}:${location.pathname}`,{
+    enabled:Boolean(firebaseConfigured&&user&&location.pathname!=='/alerts'),
+    intervalMs:60_000
+  });
   return (
     <div className={dark ? 'app dark' : 'app'}>
       <aside className={sidebarOpen ? 'sidebar open' : 'sidebar'}>
@@ -114,11 +148,11 @@ function Shell({ children }) {
           <div className="top-actions">
             <div className="search-box"><Search size={17} /><input placeholder="Search modules..." /></div>
             <button className="icon-button" aria-label="Toggle theme" onClick={() => setTheme(!dark)}>{dark ? <Sun size={18} /> : <Moon size={18} />}</button>
-            <button className="icon-button notification" aria-label="Alerts" onClick={() => navigate('/alerts')}><Bell size={18} /></button>
+            <button className="icon-button notification" aria-label={unreadAlertCount==null?'Alerts':`Alerts, ${unreadAlertCount} unread`} onClick={() => navigate('/alerts')}><Bell size={18} />{unreadAlertCount>0&&<span className="notification-count">{unreadAlertCount>99?'99+':unreadAlertCount}</span>}</button>
             <div className="profile-wrap"><button className="profile" onClick={() => setProfileOpen(!profileOpen)}><div className="avatar">{user?.email?.slice(0,2).toUpperCase()||'U'}</div><div><strong>{user?.displayName||user?.email||'Signed-in user'}</strong><small>Firebase account</small></div><ChevronDown size={14} /></button>{profileOpen && <div className="profile-menu"><button onClick={() => { setProfileOpen(false); navigate('/settings'); }}>Profile & settings</button>{user&&<button onClick={async()=>{setProfileOpen(false);await logout()}}>Sign out</button>}</div>}</div>
           </div>
         </header>
-        <main>{error&&<div className="firebase-error" role="alert"><strong>Firebase data unavailable</strong><span>{error}</span></div>}{statusConfigError&&<div className="history-notice" role="status">{statusConfigError}</div>}{children}</main>
+        <main>{error&&<div className="firebase-error" role="alert"><strong>Firebase data unavailable</strong><span>{error}</span></div>}{statusConfigError&&<div className="history-notice" role="status">{statusConfigError}</div>}<AlertNotificationContext.Provider value={setUnreadAlertCount}>{children}</AlertNotificationContext.Provider></main>
       </div>
     </div>
   );
@@ -177,8 +211,8 @@ export function SensorHealthPanel({ diagnostics, compact = false }) {
   const sensors = [
     { key: 'temperature', name: 'DHT22 temperature' },
     { key: 'humidity', name: 'DHT22 humidity' },
-    { key: 'mq7', name: 'MQ-7' },
-    { key: 'mq9', name: 'MQ-9' },
+    { key: 'mq7', name: 'MQ-7 CO-related response' },
+    { key: 'mq9', name: 'MQ-9 combustible-gas-related response' },
     { key: 'ads1115', name: 'ADS1115' }
   ];
 
@@ -196,6 +230,18 @@ export function SensorHealthPanel({ diagnostics, compact = false }) {
       </div>;
     })}
   </section>;
+}
+
+export function getNewReadingModuleIds(previousReadings, latestReadings) {
+  const freshIds = [];
+  for (const [moduleId, reading] of Object.entries(latestReadings || {})) {
+    const previous = previousReadings?.[moduleId];
+    if (!previous) continue;
+    const previousKey = `${previous.id || ''}|${previous.timestamp || ''}`;
+    const latestKey = `${reading?.id || ''}|${reading?.timestamp || ''}`;
+    if (latestKey !== '|' && latestKey !== previousKey) freshIds.push(moduleId);
+  }
+  return freshIds;
 }
 
 export function TrendChart({ data = [], compact = false, parameter, parameterName, unit, series, timeRange }) {
@@ -248,92 +294,125 @@ export function TrendChart({ data = [], compact = false, parameter, parameterNam
 function Dashboard() {
   const {modules,locations,loading,error}=useData();
   const {user}=useAuth();
+  const [serverUsageEstimate,setServerUsageEstimate]=useState(null);
+  usePollingTask(async({signal,isActive})=>{
+    try{
+      const estimate=await getFirestoreUsageEstimate(user,{signal});
+      if(isActive())setServerUsageEstimate(estimate);
+    }catch(error){
+      if(error?.name!=='AbortError'&&isActive())console.error('Unable to refresh the application-side Firestore usage estimate.',error);
+    }
+  },user?.uid||'',{
+    enabled:Boolean(user?.uid),
+    intervalMs:SERVER_USAGE_ESTIMATE_REFRESH_INTERVAL_MS
+  });
+  const usagePolicy=useFirestoreUsagePolicy(serverUsageEstimate);
   const [scope, setScope] = useState('all');
   const [latestReadings,setLatestReadings]=useState({});
   const [latestErrors,setLatestErrors]=useState([]);
   const [latestLoading,setLatestLoading]=useState(false);
+  const [freshModuleIds,setFreshModuleIds]=useState(()=>new Set());
+  const previousLatestReadings=useRef({});
+  const freshReadingTimer=useRef(null);
   const [history,setHistory]=useState({entries:[],range:null,error:'',backfillComplete:true});
   const [historyLoading,setHistoryLoading]=useState(false);
   const moduleIds=modules.map(module=>module.id).join('|');
   const selectedModules=scope==='all'?modules:modules.filter(module=>module.id===scope);
   const selectedIds=selectedModules.map(module=>module.id).join('|');
+  const automaticHistoryRefreshEnabled=Boolean(
+    serverUsageEstimate
+    && usagePolicy.automaticHistoryRefreshIntervalMs!==null
+    && user?.uid
+    && !loading
+    && selectedIds
+  );
 
-  useEffect(()=>{
-    if(!user?.uid||loading||!moduleIds){
-      setLatestReadings({});
-      setLatestErrors([]);
-      setLatestLoading(Boolean(user?.uid&&loading));
-      return undefined;
-    }
-    let active=true;
-    const refresh=async()=>{
-      const results=await Promise.all(moduleIds.split('|').map(async moduleId=>{
-        try{
-          const readings=await getModuleReadings(moduleId,user,1);
-          return {moduleId,reading:readings[0]||null,error:''};
-        }catch(error){
-          return {moduleId,reading:null,error:error.message};
-        }
-      }));
-      if(active){
-        setLatestReadings(Object.fromEntries(results.filter(item=>item.reading).map(item=>[item.moduleId,item.reading])));
-        setLatestErrors(results.filter(item=>item.error).map(item=>item.error));
-        setLatestLoading(false);
+  const refreshLatest=useLatestReadingPolling(async ({ signal, isActive, firstLoad, manual }) => {
+    if (!user?.uid || loading || !moduleIds) {
+      if (isActive()) {
+        setLatestReadings({});
+        setLatestErrors([]);
+        setLatestLoading(Boolean(user?.uid && loading));
       }
-    };
-    setLatestLoading(true);
-    refresh();
-    const interval=window.setInterval(refresh,10000);
-    return()=>{active=false;window.clearInterval(interval)};
-  },[user,loading,moduleIds]);
+      return;
+    }
+    if (firstLoad||manual) setLatestLoading(true);
+    const results = await Promise.all(moduleIds.split('|').map(async moduleId => {
+      try {
+        const readings = await getModuleReadings(moduleId, user, 1, { signal });
+        return { moduleId, reading: readings[0] || null, error: '' };
+      } catch (error) {
+        return { moduleId, reading: null, error: error.message };
+      }
+    }));
+    if (isActive()) {
+      setLatestReadings(Object.fromEntries(results.filter(item => item.reading).map(item => [item.moduleId, item.reading])));
+      setLatestErrors(results.filter(item => item.error).map(item => item.error));
+      setLatestLoading(false);
+    }
+  }, `${user?.uid || ''}:${loading}:${moduleIds}`, Boolean(user?.uid && !loading && moduleIds));
 
+  useEffect(() => {
+    const previousReadings = previousLatestReadings.current;
+    const freshIds = getNewReadingModuleIds(previousReadings, latestReadings);
+    previousLatestReadings.current = latestReadings;
+    if (!freshIds.length) return undefined;
+    setFreshModuleIds(new Set(freshIds));
+    if (freshReadingTimer.current) window.clearTimeout(freshReadingTimer.current);
+    freshReadingTimer.current = window.setTimeout(() => setFreshModuleIds(new Set()), 3000);
+    return undefined;
+  }, [latestReadings]);
+
+  useEffect(() => () => {
+    if (freshReadingTimer.current) window.clearTimeout(freshReadingTimer.current);
+  }, []);
+
+  const refreshHistory=usePollingTask(async({signal,isActive,firstLoad,manual})=>{
+    if(!user?.uid||loading||!selectedIds){
+      if(isActive()){
+        setHistory({entries:[],range:null,error:'',backfillComplete:true});
+        setHistoryLoading(false);
+      }
+      return;
+    }
+    const end=new Date();
+    const range=getHistoryRange('24h','','',end);
+    if(firstLoad||manual)setHistoryLoading(true);
+    const results=await Promise.all(selectedIds.split('|').map(async moduleId=>{
+      try{
+        const [history,readings]=await Promise.all([
+          getModuleHistory(moduleId,user,range,{signal}),
+          getModuleReadingsInRange(moduleId,user,{...range,signal})
+        ]);
+        return {moduleId,history,readings};
+      }catch(error){
+        return {moduleId,error:error.message};
+      }
+    }));
+    if(!isActive())return;
+    const entries=results.filter(item=>item.history);
+    const failures=results.filter(item=>item.error);
+    setHistory({
+      entries,
+      range,
+      error:failures.length?`${failures.length} module history request(s) failed: ${failures.map(item=>item.error).join('; ')}`:'',
+      backfillComplete:entries.every(item=>item.history.backfillComplete)
+    });
+    setHistoryLoading(false);
+  },`${user?.uid||''}:${loading}:${selectedIds}:${usagePolicy.automaticHistoryRefreshIntervalMs}:${automaticHistoryRefreshEnabled}`,{
+    enabled:automaticHistoryRefreshEnabled,
+    intervalMs:usagePolicy.automaticHistoryRefreshIntervalMs||0,
+    runOnMount:automaticHistoryRefreshEnabled
+  });
   useEffect(()=>{
-    if(!user?.uid||loading){
-      setHistory({entries:[],range:null,error:'',backfillComplete:true});
-      setHistoryLoading(false);
-      return undefined;
-    }
-    if(!selectedIds){
-      setHistory({entries:[],range:null,error:'',backfillComplete:true});
-      setHistoryLoading(false);
-      return undefined;
-    }
-    let active=true;
-    let firstLoad=true;
-    const refresh=async()=>{
-      const end=new Date();
-      const range=getHistoryRange('24h','','',end);
-      if(firstLoad)setHistoryLoading(true);
-      const results=await Promise.all(selectedIds.split('|').map(async moduleId=>{
-        try{
-          const data=await getModuleHistory(moduleId,user,range);
-          return {moduleId,history:data};
-        }catch(error){
-          return {moduleId,error:error.message};
-        }
-      }));
-      if(!active)return;
-      const entries=results.filter(item=>item.history);
-      const failures=results.filter(item=>item.error);
-      setHistory({
-        entries,
-        range,
-        error:failures.length?`${failures.length} module history request(s) failed: ${failures.map(item=>item.error).join('; ')}`:'',
-        backfillComplete:entries.every(item=>item.history.backfillComplete)
-      });
-      setHistoryLoading(false);
-      firstLoad=false;
-    };
-    refresh();
-    const interval=window.setInterval(refresh,60000);
-    return()=>{active=false;window.clearInterval(interval)};
-  },[user,loading,selectedIds]);
+    if(usagePolicy.automaticHistoryRefreshPaused)setHistoryLoading(false);
+  },[usagePolicy.automaticHistoryRefreshPaused]);
 
   const historyEntries=history.entries.map(entry=>({
     ...entry,
     module:modules.find(module=>module.id===entry.moduleId)||{id:entry.moduleId,name:entry.moduleId}
   }));
-  const historyView=history.range?buildHistoryView(historyEntries,'temperature',history.range):null;
+  const historyView=history.range?buildHistoryView(historyEntries,'temperature',history.range,{useRawReadings:true}):null;
   const latestValues=modules.filter(module=>module.status==='online').map(module=>latestReadings[module.id]).filter(Boolean);
   const average=field=>{
     const values=latestValues.map(reading=>reading[field]).filter(Number.isFinite);
@@ -355,7 +434,7 @@ function Dashboard() {
     </section>
     <section className="content-grid">
       <div className="panel chart-panel">
-        <div className="panel-header"><div><h3>Temperature trend</h3><p>Actual Firestore readings · Temperature (°C) · Last 24 hours · {chartScope}</p></div><NavLink className="text-button" to="/analytics">View analytics</NavLink></div>
+        <div className="panel-header"><div><h3>Temperature trend</h3><p>Actual Firestore readings · Temperature (°C) · Last 24 hours · {chartScope} · {automaticHistoryRefreshEnabled?`history refreshes every ${usagePolicy.automaticHistoryRefreshIntervalMs/60_000} minutes`:'history refresh is on demand'}</p></div><div className="filter-row"><button type="button" className="secondary-button" onClick={refreshHistory} disabled={historyLoading||!selectedIds}><RefreshCw size={15}/>Refresh history</button><NavLink className="text-button" to="/analytics">View analytics</NavLink></div></div>
         {error?<div className="empty-state dashboard-empty" role="alert"><h3>Reading history unavailable</h3><p>{error}</p></div>:
           historyLoading?<div className="empty-state dashboard-empty"><h3>Loading reading history…</h3></div>:
           history.error&&!historyView?.hasData?<div className="empty-state dashboard-empty" role="alert"><h3>Unable to load complete reading history</h3><p>{history.error}</p></div>:
@@ -366,27 +445,30 @@ function Dashboard() {
             {!history.backfillComplete&&<p className="history-notice" role="status">Earlier readings are not included until the documented manual historical backfill is completed.</p>}
           </>}
       </div>
-      <div className="panel readings-panel"><div className="panel-header"><div><h3>Latest readings</h3><p>Across active modules</p></div></div>
+      <div className="panel readings-panel"><div className="panel-header"><div><h3>Latest readings</h3><p>Across active modules · refreshes every {LATEST_READING_POLL_INTERVAL_MS/1000} seconds</p></div></div>
         <div className="reading-list">
           <div><span className="reading-dot orange"><Thermometer size={16} /></span><p>Temperature<strong>{average('temperature') ?? 'Unavailable'} °C</strong></p></div>
           <div><span className="reading-dot blue"><Droplets size={16} /></span><p>Humidity<strong>{average('humidity') ?? 'Unavailable'} %</strong></p></div>
-          <div><span className="reading-dot purple"><Gauge size={16} /></span><p>MQ-7 raw reading<strong>{average('mq7Raw') ?? 'Unavailable'} raw</strong></p></div>
-          <div><span className="reading-dot teal"><Gauge size={16} /></span><p>MQ-9 raw reading<strong>{average('mq9Raw') ?? 'Unavailable'} raw</strong></p></div>
+          <div><span className="reading-dot purple"><Gauge size={16} /></span><p>MQ-7 CO-related response · Uncalibrated<strong>{average('mq7Raw') ?? 'Unavailable'} raw · {average('mq7Voltage') ?? 'Unavailable'} V</strong></p></div>
+          <div><span className="reading-dot teal"><Gauge size={16} /></span><p>MQ-9 combustible-gas-related response · Uncalibrated<strong>{average('mq9Raw') ?? 'Unavailable'} raw · {average('mq9Voltage') ?? 'Unavailable'} V</strong></p></div>
         </div>
+        <button type="button" className="text-button" onClick={refreshLatest} disabled={latestLoading||!moduleIds}><RefreshCw size={15}/>Refresh latest readings</button>
         {latestLoading&&<p className="history-notice">Loading latest readings…</p>}
         {latestErrors.length>0&&<div className="form-error" role="alert">{latestErrors.join('; ')}</div>}
       </div>
     </section>
-    <section className="panel"><div className="panel-header"><div><h3>Monitoring modules</h3><p>{modules.length} registered devices · Firestore</p></div></div>{error?<div className="empty-state dashboard-empty" role="alert"><h3>Unable to load modules</h3><p>{error}</p></div>:loading?<div className="empty-state dashboard-empty"><h3>Loading modules…</h3></div>:modules.length?<div className="module-grid">{modules.map(m => <ModuleCard key={m.id} module={m} reading={latestReadings[m.id]} status={moduleStatus(m)} />)}</div>:<div className="empty-state dashboard-empty"><h3>No modules registered</h3><p>Register a module and connect its device to begin monitoring.</p></div>}</section>
+    {!serverUsageEstimate&&<p className="history-notice" role="status">Automatic history refresh is waiting for the backend usage estimate; manual refresh is available.</p>}
+    {usagePolicy.automaticHistoryRefreshPaused&&<p className="history-notice" role="status">Automatic historical refresh is paused at the current application-side usage estimate. Use Refresh history when needed.</p>}
+    <section className="panel"><div className="panel-header"><div><h3>Monitoring modules</h3><p>{modules.length} registered devices · Firestore</p></div></div>{error?<div className="empty-state dashboard-empty" role="alert"><h3>Unable to load modules</h3><p>{error}</p></div>:loading?<div className="empty-state dashboard-empty"><h3>Loading modules…</h3></div>:modules.length?<div className="module-grid">{modules.map(m => <ModuleCard key={m.id} module={m} reading={latestReadings[m.id]} status={moduleStatus(m)} fresh={freshModuleIds.has(m.id)} />)}</div>:<div className="empty-state dashboard-empty"><h3>No modules registered</h3><p>Register a module and connect its device to begin monitoring.</p></div>}</section>
   </>;
 }
 
-function ModuleCard({ module: m, reading, status }) {
+function ModuleCard({ module: m, reading, status, fresh = false }) {
   const {locations}=useData();
   const loc = locations.find(l => l.id === m.locationId);
   const lastData=formatReadingTimestamp(reading?.timestamp||m.lastSeenAt);
   const temperature=reading?.temperature==null?'Unavailable':`${reading.temperature} °C`;
-  return <article className="module-card"><div className="module-card-head"><div className="device-icon"><Cpu size={21} /></div><StatusBadge status={status||m.status} /></div><h3>{m.name}</h3><span className="device-id">{m.deviceId}</span><p><MapPin size={14} />{loc?.name || 'Unassigned location'}</p><div className="module-meta"><span>Last reading<strong>{lastData}</strong></span><span>{readingDisplayLabel(status||m.status,'Temperature')}<strong>{temperature}</strong></span></div><div className="sensor-pills">{(m.sensors||[]).length?m.sensors.map(s => <span key={s}>{s}</span>):<span>No sensors configured</span>}</div><SensorHealthPanel diagnostics={m.sensorDiagnostics} compact/></article>;
+  return <article className={`module-card${fresh?' new-reading':''}`}><div className="module-card-head"><div className="device-icon"><Cpu size={21} /></div><StatusBadge status={status||m.status} /></div><h3>{m.name}</h3><span className="device-id">{m.deviceId}</span><p><MapPin size={14} />{loc?.name || 'Unassigned location'}</p><div className="module-meta"><span>Last reading<strong>{lastData}</strong></span><span>{readingDisplayLabel(status||m.status,'Temperature')}<strong>{temperature}</strong></span></div><div className="sensor-pills">{(m.sensors||[]).length?m.sensors.map(s => <span key={s}>{s}</span>):<span>No sensors configured</span>}</div><SensorHealthPanel diagnostics={m.sensorDiagnostics} compact/></article>;
 }
 
 export function Modules() {
@@ -482,44 +564,55 @@ function Live() {
   const [readings,setReadings]=useState({});
   const [readingErrors,setReadingErrors]=useState({});
   const [readingsLoading,setReadingsLoading]=useState(false);
+  const [freshModuleIds,setFreshModuleIds]=useState(()=>new Set());
+  const previousLiveReadings=useRef({});
+  const liveFreshTimer=useRef(null);
   const selected=scope==='all'?modules:modules.filter(module=>module.id===scope);
   const selectedIds=selected.map(module=>module.id).join('|');
 
-  useEffect(()=>{
-    if(!user?.uid||modulesLoading||!selectedIds){
-      setReadings({});
-      setReadingErrors({});
-      setReadingsLoading(false);
-      return undefined;
-    }
-    let active=true;
-    let firstLoad=true;
-    const refresh=async()=>{
-      if(firstLoad)setReadingsLoading(true);
-      const results=await Promise.all(selectedIds.split('|').map(async moduleId=>{
-        try{
-          const items=await getModuleReadings(moduleId,user,1);
-          return [moduleId,{reading:items[0]||null,error:''}];
-        }catch(error){
-          return [moduleId,{reading:null,error:error.message}];
-        }
-      }));
-      if(active){
-        setReadings(Object.fromEntries(results.map(([moduleId,result])=>[moduleId,result.reading])));
-        setReadingErrors(Object.fromEntries(results.filter(([,result])=>result.error).map(([moduleId,result])=>[moduleId,result.error])));
+  const refreshReadings=useLatestReadingPolling(async ({ signal, isActive, firstLoad, manual }) => {
+    if (!user?.uid || modulesLoading || !selectedIds) {
+      if (isActive()) {
+        setReadings({});
+        setReadingErrors({});
         setReadingsLoading(false);
-        firstLoad=false;
       }
-    };
-    refresh();
-    const interval=window.setInterval(refresh,10000);
-    return()=>{active=false;window.clearInterval(interval)};
-  },[user,modulesLoading,selectedIds]);
+      return;
+    }
+    if (firstLoad||manual) setReadingsLoading(true);
+    const results = await Promise.all(selectedIds.split('|').map(async moduleId => {
+      try {
+        const items = await getModuleReadings(moduleId, user, 1, { signal });
+        return [moduleId, { reading: items[0] || null, error: '' }];
+      } catch (error) {
+        return [moduleId, { reading: null, error: error.message }];
+      }
+    }));
+    if (isActive()) {
+      setReadings(Object.fromEntries(results.map(([moduleId, result]) => [moduleId, result.reading])));
+      setReadingErrors(Object.fromEntries(results.filter(([, result]) => result.error).map(([moduleId, result]) => [moduleId, result.error])));
+      setReadingsLoading(false);
+    }
+  }, `${user?.uid || ''}:${modulesLoading}:${selectedIds}`, Boolean(user?.uid && !modulesLoading && selectedIds));
+
+  useEffect(() => {
+    const freshIds = getNewReadingModuleIds(previousLiveReadings.current, readings);
+    previousLiveReadings.current = readings;
+    if (!freshIds.length) return undefined;
+    setFreshModuleIds(new Set(freshIds));
+    if (liveFreshTimer.current) window.clearTimeout(liveFreshTimer.current);
+    liveFreshTimer.current = window.setTimeout(() => setFreshModuleIds(new Set()), 3000);
+    return undefined;
+  }, [readings]);
+
+  useEffect(() => () => {
+    if (liveFreshTimer.current) window.clearTimeout(liveFreshTimer.current);
+  }, []);
 
   return <>
     <div className="toolbar"><div><h2>Live monitoring</h2><p>Actual readings from registered modules</p></div><div className="filter-row"><select aria-label="Live module" className="scope-select" value={scope} onChange={event=>setScope(event.target.value)}><option value="all">All modules</option>{modules.map(module=><option key={module.id} value={module.id}>{module.name} · {module.status==='never_connected'?'Never connected':module.status}</option>)}</select></div></div>
     <div className="panel">
-      <div className="panel-header"><div><h3>Authenticated device readings</h3><p>Actual uploads only · refreshes every 10 seconds</p></div></div>
+      <div className="panel-header"><div><h3>Authenticated device readings</h3><p>Actual uploads only · refreshes every {LATEST_READING_POLL_INTERVAL_MS/1000} seconds</p></div><button type="button" className="secondary-button" onClick={refreshReadings} disabled={readingsLoading||!selectedIds}><RefreshCw size={15}/>Refresh now</button></div>
       {modulesError?<div className="empty-state live-empty-state" role="alert"><h3>Live readings unavailable</h3><p>{modulesError}</p></div>:
        modulesLoading||readingsLoading?<div className="empty-state live-empty-state"><div className="spinner"/><h3>Loading readings…</h3></div>:
        !modules.length?<div className="empty-state live-empty-state"><h3>No modules registered</h3><p>Register a module, provision its device, and connect it to start receiving readings.</p></div>:
@@ -531,7 +624,7 @@ function Live() {
          const status=module.status;
          const lastReceived=formatLastSeen(stamp);
          const historical=Boolean(reading&&status!=='online');
-         return <section className="live-module" key={module.id}>
+         return <section className={`live-module${freshModuleIds.has(module.id)?' new-reading':''}`} key={module.id}>
           <div className="live-empty-row"><div><strong>{module.name}</strong><span>{location?.name||'Unassigned location'} · {module.deviceId}</span></div><div><span>Last successful communication: {lastReceived}</span><StatusBadge status={status}/></div></div>
            {readingErrors[module.id]&&<div className="form-error" role="alert">{readingErrors[module.id]}</div>}
           {historical&&<p className="history-notice" role="status">The module is {status==='disabled'?'disabled':status==='never_connected'?'never connected':'offline'}. The most recent reading below is historical, not a current live value.</p>}
@@ -540,8 +633,8 @@ function Live() {
           {reading?<div className="stats-grid live-grid">
             <MetricCard icon={Thermometer} label={readingDisplayLabel(status,'Temperature')} value={reading.temperature} unit="°C" tone="orange"/>
             <MetricCard icon={Droplets} label={readingDisplayLabel(status,'Humidity')} value={reading.humidity} unit="%" tone="blue"/>
-            <MetricCard icon={Activity} label={readingDisplayLabel(status,'MQ-7 raw reading')} value={reading.mq7Raw} unit="raw" tone="amber" detail={reading.mq7Voltage==null?'Sensor unavailable':`${reading.mq7Voltage} V · not calibrated to ppm`}/>
-            <MetricCard icon={Activity} label={readingDisplayLabel(status,'MQ-9 raw reading')} value={reading.mq9Raw} unit="raw" tone="amber" detail={reading.mq9Voltage==null?'Sensor unavailable':`${reading.mq9Voltage} V · not calibrated to ppm`}/>
+            <MetricCard icon={Activity} label={readingDisplayLabel(status,'MQ-7 CO-related response')} value={reading.mq7Raw} unit="raw · Uncalibrated" tone="amber" detail={reading.mq7Voltage==null?'Sensor unavailable':`${reading.mq7Voltage} V · not calibrated to ppm`}/>
+            <MetricCard icon={Activity} label={readingDisplayLabel(status,'MQ-9 combustible-gas-related response')} value={reading.mq9Raw} unit="raw · Uncalibrated" tone="amber" detail={reading.mq9Voltage==null?'Sensor unavailable':`${reading.mq9Voltage} V · not calibrated to ppm or methane concentration`}/>
            </div>:<div className="empty-state live-empty-state"><Activity size={30}/><h3>{readingErrors[module.id]?'Unable to load readings':status==='never_connected'?'Device has not uploaded its first valid reading':'No readings available'}</h3><p>{status==='never_connected'?'Provision and connect the registered device to receive its first valid sensor reading.':'Missing sensors are shown as unavailable; no sample values are substituted.'}</p></div>}
          </section>;
        })}
@@ -550,7 +643,7 @@ function Live() {
 }
 
 function Analytics() {
-  const {locations,modules,error:modulesError}=useData();
+  const {locations,modules,loading:modulesLoading,error:modulesError}=useData();
   const {user}=useAuth();
   const [parameter,setParameter]=useState('temperature');
   const [period,setPeriod]=useState('24h');
@@ -563,40 +656,37 @@ function Analytics() {
   const config=SENSOR_PARAMETERS[parameter]||SENSOR_PARAMETERS.temperature;
   const selectedModules=filterModules(modules,scopeType,scopeId);
   const selectedIds=selectedModules.map(module=>module.id).join('|');
+  const shouldFetch=Boolean(user?.uid&&!modulesLoading&&selectedIds&&!range.error&&config.available);
 
-  useEffect(()=>{
+  const refreshAnalytics=usePollingTask(async({signal,isActive})=>{
     const requestRange=getHistoryRange(period,customStart,customEnd);
-    if(requestRange.error||!SENSOR_PARAMETERS[parameter]?.available||!user?.uid||!selectedIds){
-      setRemoteHistory({entries:[],range:requestRange.error?null:requestRange,loading:false,error:''});
-      return undefined;
-    }
-    let active=true;
     setRemoteHistory(current=>({...current,loading:true,error:''}));
-    Promise.all(selectedIds.split('|').map(async moduleId=>{
+    const results=await Promise.all(selectedIds.split('|').map(async moduleId=>{
       try{
         const [history,readings]=await Promise.all([
-          getModuleHistory(moduleId,user,requestRange),
-          getModuleReadingsInRange(moduleId,user,requestRange)
+          getModuleHistory(moduleId,user,{...requestRange,signal}),
+          getModuleReadingsInRange(moduleId,user,{...requestRange,signal})
         ]);
         return {moduleId,history,readings};
       }catch(error){
         return {moduleId,error:error.message};
       }
-    })).then(results=>{
-      if(!active)return;
-      const entries=results.filter(item=>item.history);
-      const failures=results.filter(item=>item.error);
-      setRemoteHistory({
-        entries,
-        range:requestRange,
-        loading:false,
-        error:failures.length?`${failures.length} module history request(s) failed: ${failures.map(item=>item.error).join('; ')}`:''
-      });
+    }));
+    if(!isActive())return;
+    const entries=results.filter(item=>item.history);
+    const failures=results.filter(item=>item.error);
+    setRemoteHistory({
+      entries,
+      range:requestRange,
+      loading:false,
+      error:failures.length?`${failures.length} module history request(s) failed: ${failures.map(item=>item.error).join('; ')}`:''
     });
-    return()=>{active=false};
-  },[user,parameter,period,customStart,customEnd,selectedIds]);
+  },`${user?.uid||''}:${parameter}:${period}:${customStart}:${customEnd}:${scopeType}:${scopeId}:${selectedIds}`,{
+    enabled:shouldFetch,
+    intervalMs:0
+  });
 
-  const historyEntries=remoteHistory.entries.map(entry=>({
+  const historyEntries=(shouldFetch?remoteHistory.entries:[]).map(entry=>({
     ...entry,
     module:modules.find(module=>module.id===entry.moduleId)||{id:entry.moduleId,name:entry.moduleId}
   }));
@@ -614,13 +704,39 @@ function Analytics() {
   const scopeName=scopeType==='all-locations'?'All locations':scopeType==='location'?locations.find(l=>l.id===scopeId)?.name||'Selected location':scopeType==='all-modules'?'All modules':scopeModule?.name||'Selected module';
   const scopeStatus=scopeModule?` · ${scopeModule.status==='never_connected'?'Never connected':scopeModule.status} · Last communication ${scopeModule.lastSeen}`:'';
   const periodName=period==='custom'?`${customStart||'Start'} to ${customEnd||'End'}`:period==='24h'?'Last 24 hours':period==='7d'?'Last 7 days':'Last 30 days';
+  const exportCsv=()=>{
+    const rows=[['timestamp','module_id','module_name','temperature_c','humidity_pct','mq7_raw','mq7_voltage','mq9_raw','mq9_voltage']];
+    for(const entry of historyEntries){
+      for(const reading of entry.readings||[]){
+        rows.push([
+          reading.timestamp||'',
+          entry.moduleId,
+          entry.module?.name||entry.moduleId,
+          reading.temperature ?? '',
+          reading.humidity ?? '',
+          reading.mq7Raw ?? '',
+          reading.mq7Voltage ?? '',
+          reading.mq9Raw ?? '',
+          reading.mq9Voltage ?? ''
+        ]);
+      }
+    }
+    const csv=rows.map(row=>row.map(value=>`"${String(value).replace(/"/g,'""')}"`).join(',')).join('\r\n');
+    const url=URL.createObjectURL(new Blob([csv],{type:'text/csv;charset=utf-8'}));
+    const anchor=document.createElement('a');
+    anchor.href=url;
+    anchor.download=`smartair-${parameter}-${period}-${new Date().toISOString().slice(0,10)}.csv`;
+    anchor.click();
+    URL.revokeObjectURL(url);
+  };
   const metricValue=(key)=>{
     if(!Number.isFinite(stats?.[key]))return null;
     if(parameter==='mq7'||parameter==='mq9')return key==='average'?stats[key].toFixed(1):String(Math.round(stats[key]));
+    if(parameter==='mq7Voltage'||parameter==='mq9Voltage')return stats[key].toFixed(3);
     return stats[key].toFixed(1);
   };
   return <>
-    <div className="toolbar"><div><h2>Analytics</h2><p>Historical trends and statistical summaries</p></div><div className="filter-row"><select aria-label="Analytics scope" value={scopeId?`${scopeType}:${scopeId}`:scopeType} onChange={e=>{const [type,id]=e.target.value.split(':');setScopeType(type||e.target.value);setScopeId(id||'')}}><option value="all-locations">All locations</option>{locations.map(l=><option key={l.id} value={`location:${l.id}`}>Location: {l.name}</option>)}<option value="all-modules">All modules</option>{modules.map(m=><option key={m.id} value={`module:${m.id}`}>Module: {m.name} · {m.status==='never_connected'?'Never connected':m.status} · {m.lastSeen}</option>)}</select><select aria-label="Analytics parameter" value={parameter} onChange={e=>setParameter(e.target.value)}><option value="temperature">Temperature</option><option value="humidity">Humidity</option><option value="mq7">MQ-7</option><option value="mq9">MQ-9</option><option value="pm1">PM1.0</option><option value="pm25">PM2.5</option><option value="pm10">PM10</option></select><select aria-label="Analytics date range" value={period} onChange={e=>setPeriod(e.target.value)}><option value="24h">Last 24 hours</option><option value="7d">Last 7 days</option><option value="30d">Last 30 days</option><option value="custom">Custom range</option></select></div></div>
+    <div className="toolbar"><div><h2>Analytics</h2><p>Historical trends and statistical summaries</p></div><div className="filter-row"><select aria-label="Analytics scope" value={scopeId?`${scopeType}:${scopeId}`:scopeType} onChange={e=>{const [type,id]=e.target.value.split(':');setScopeType(type||e.target.value);setScopeId(id||'')}}><option value="all-locations">All locations</option>{locations.map(l=><option key={l.id} value={`location:${l.id}`}>Location: {l.name}</option>)}<option value="all-modules">All modules</option>{modules.map(m=><option key={m.id} value={`module:${m.id}`}>Module: {m.name} · {m.status==='never_connected'?'Never connected':m.status} · {m.lastSeen}</option>)}</select><select aria-label="Analytics parameter" value={parameter} onChange={e=>setParameter(e.target.value)}><option value="temperature">Temperature</option><option value="humidity">Humidity</option><option value="mq7">MQ-7 CO-related response (raw, uncalibrated)</option><option value="mq7Voltage">MQ-7 voltage (uncalibrated)</option><option value="mq9">MQ-9 combustible-gas-related response (raw, uncalibrated)</option><option value="mq9Voltage">MQ-9 voltage (uncalibrated)</option><option value="pm1">PM1.0</option><option value="pm25">PM2.5</option><option value="pm10">PM10</option></select><select aria-label="Analytics date range" value={period} onChange={e=>setPeriod(e.target.value)}><option value="24h">Last 24 hours</option><option value="7d">Last 7 days</option><option value="30d">Last 30 days</option><option value="custom">Custom range</option></select><button type="button" className="secondary-button" onClick={refreshAnalytics} disabled={remoteHistory.loading||!shouldFetch}><RefreshCw size={15}/>Refresh</button><button type="button" className="secondary-button" onClick={exportCsv} disabled={!hasData}>Export CSV</button></div></div>
     {period==='custom'&&<div className="custom-range"><label>Start<input aria-label="Custom start date" type="date" value={customStart} onChange={e=>setCustomStart(e.target.value)}/></label><label>End<input aria-label="Custom end date" type="date" value={customEnd} onChange={e=>setCustomEnd(e.target.value)}/></label><small>Custom ranges use UTC calendar days and are limited to 10 years.</small></div>}
     <section className="stats-grid"><MetricCard icon={Activity} label="Minimum" value={metricValue('minimum')} unit={config.unit} tone="blue"/><MetricCard icon={Activity} label="Maximum" value={metricValue('maximum')} unit={config.unit} tone="orange"/><MetricCard icon={Activity} label="Average" value={metricValue('average')} unit={config.unit} tone="purple"/><MetricCard icon={Activity} label="Latest" value={metricValue('latest')} unit={config.unit} tone="green" detail={stats?.latestTimestamp?`Received ${formatReadingTimestamp(stats.latestTimestamp)}`:undefined}/></section>
     <div className="panel"><div className="panel-header"><div><h3>{config.name} trend</h3><p>{scopeName}{scopeStatus} · {config.name} · {config.unit} · {periodName} · Firestore actual readings{remoteHistory.range?' · line breaks after 5 minutes without a reading':''}</p></div></div>
@@ -639,63 +755,417 @@ function Analytics() {
   </>;
 }
 
+export function stripMarkdownForPdf(markdown) {
+  if (typeof markdown !== 'string') return '';
+  return markdown
+    .replace(/^\s{0,3}#{1,6}\s+/gm,'')
+    .replace(/\*\*(.*?)\*\*/g,'$1')
+    .replace(/__(.*?)__/g,'$1')
+    .replace(/`([^`]+)`/g,'$1')
+    .replace(/^\s{0,3}[-*]\s+/gm,'• ')
+    .replace(/^\s{0,3}\d+\.\s+/gm,'• ')
+    .replace(/^\s*\|?\s*:?-+:?\s*(\||$)/gm,'')
+    .replace(/\|/g,'  ');
+}
+
+export function ReportMarkdown({content=''}) {
+  const html=DOMPurify.sanitize(marked.parse(typeof content==='string'?content:''),{
+    USE_PROFILES:{html:true}
+  });
+  return <div className="smartair-markdown" dangerouslySetInnerHTML={{__html:html}} />;
+}
+
+export function buildReportPdfData(report) {
+  const measured=report?.measured?.measured||{};
+  const dataQuality=report?.measured?.dataQuality||null;
+  return {
+    title:report?.title||'SmartAir report',
+    period:report?.period||null,
+    scope:report?.scope||null,
+    measurementSummary: [
+      ['Sensor','Count','Minimum','Maximum','Average','Unit'],
+      ['Temperature',measured.temperature?.count??0,measured.temperature?.minimum??null,measured.temperature?.maximum??null,measured.temperature?.average??null,'°C'],
+      ['Humidity',measured.humidity?.count??0,measured.humidity?.minimum??null,measured.humidity?.maximum??null,measured.humidity?.average??null,'%'],
+      ['MQ-7 CO-related response',measured.mq7Raw?.count??0,measured.mq7Raw?.minimum??null,measured.mq7Raw?.maximum??null,measured.mq7Raw?.average??null,'raw counts · uncalibrated'],
+      ['MQ-7 voltage',measured.mq7Voltage?.count??0,measured.mq7Voltage?.minimum??null,measured.mq7Voltage?.maximum??null,measured.mq7Voltage?.average??null,'V'],
+      ['MQ-9 combustible-gas-related response',measured.mq9Raw?.count??0,measured.mq9Raw?.minimum??null,measured.mq9Raw?.maximum??null,measured.mq9Raw?.average??null,'raw counts · uncalibrated'],
+      ['MQ-9 voltage',measured.mq9Voltage?.count??0,measured.mq9Voltage?.minimum??null,measured.mq9Voltage?.maximum??null,measured.mq9Voltage?.average??null,'V']
+    ],
+    content:stripMarkdownForPdf(report?.content||''),
+    dataQuality,
+    disclaimer:'MQ-7/MQ-9 raw counts and voltage are uncalibrated and cannot establish CO or combustible-gas concentration or safety. Stable voltage does not prove absence of gas spikes. Temperature and humidity alone do not establish indoor safety.'
+  };
+}
+
+export function sortReportsNewestFirst(reports) {
+  return [...(Array.isArray(reports)?reports:[])].sort((left,right)=>{
+    const leftTime=timestampValueForReports(left?.createdAt);
+    const rightTime=timestampValueForReports(right?.createdAt);
+    return (rightTime||0)-(leftTime||0);
+  });
+}
+
+function timestampValueForReports(value) {
+  if(!value)return 0;
+  if(typeof value.toMillis==='function')return value.toMillis();
+  if(typeof value.toDate==='function')return value.toDate().getTime();
+  if(typeof value==='number')return value;
+  if(typeof value._seconds==='number')return value._seconds*1000+(value._nanoseconds||0)/1_000_000;
+  if(typeof value.seconds==='number')return value.seconds*1000+(value.nanoseconds||0)/1_000_000;
+  if(typeof value==='string'){const parsed=Date.parse(value);return Number.isFinite(parsed)?parsed:0}
+  return 0;
+}
+
 function Reports() {
+  const {modules,locations}=useData();
   const {user,firebaseConfigured}=useAuth();
   const [reports,setReports]=useState([]);
   const [loading,setLoading]=useState(true);
+  const [loadingMore,setLoadingMore]=useState(false);
+  const [generating,setGenerating]=useState(false);
   const [error,setError]=useState('');
+  const [success,setSuccess]=useState('');
+  const [selectedReport,setSelectedReport]=useState(null);
+  const [hasMore,setHasMore]=useState(false);
+  const [nextCursor,setNextCursor]=useState(null);
+  const [scopeType,setScopeType]=useState('all-locations');
+  const [scopeId,setScopeId]=useState('');
+  const [period,setPeriod]=useState('24h');
+  const [reload,setReload]=useState(0);
+
   useEffect(()=>{
+    let active=true;
     setReports([]);
     if(!firebaseConfigured){setError('Firebase is not configured. Reports cannot be loaded.');setLoading(false);return undefined}
     if(!user?.uid){setError('Sign in to load saved reports.');setLoading(false);return undefined}
     setError('');
     setLoading(true);
-    return subscribeUserReports(user.uid,items=>{
-      setReports(items.filter(report=>report.mode!=='demo'&&report.isDemo!==true));
-      setLoading(false);
-    },loadError=>{
-      setReports([]);
-      setError(`Saved reports could not be loaded from Firestore: ${loadError.message}`);
-      setLoading(false);
+    getReports(user,{limit:10}).then(page=>{
+      if(active){
+        setReports(sortReportsNewestFirst(page.reports.filter(report=>report.mode!=='demo'&&report.isDemo!==true)));
+        setHasMore(page.hasMore);
+        setNextCursor(page.nextCursor);
+        setLoading(false);
+      }
+    }).catch(loadError=>{
+      if(active){setReports([]);setError(`Saved reports could not be loaded: ${loadError.message}`);setLoading(false)}
     });
-  },[user?.uid,firebaseConfigured]);
+    return ()=>{active=false};
+  },[user?.uid,firebaseConfigured,reload]);
+
+  const generate=async()=>{
+    if(generating||!user?.uid)return;
+    setGenerating(true);
+    setError('');
+    setSuccess('');
+    const end=new Date();
+    const duration=period==='7d'?7*24*60*60*1000:period==='30d'?30*24*60*60*1000:24*60*60*1000;
+    try{
+      const generated=await generateReport(user,{
+        scopeType,
+        scopeId,
+        startAt:new Date(end.getTime()-duration).toISOString(),
+        endAt:end.toISOString(),
+        requestId:crypto.randomUUID()
+      });
+      setSelectedReport(generated);
+      setSuccess('Report generated and saved successfully.');
+      setReload(value=>value+1);
+    }catch(generateError){setError(generateError.message)}
+    finally{setGenerating(false)}
+  };
+
+  const loadMore=async()=>{
+    if(!user?.uid||loadingMore||!hasMore||!nextCursor)return;
+    setLoadingMore(true);
+    try{
+      const page=await getReports(user,{limit:10,cursor:nextCursor});
+      setReports(current=>sortReportsNewestFirst([
+        ...current,
+        ...page.reports.filter(report=>report.mode!=='demo'&&report.isDemo!==true)
+      ]));
+      setHasMore(page.hasMore);
+      setNextCursor(page.nextCursor);
+    }catch(loadError){setError(`More reports could not be loaded: ${loadError.message}`)}
+    finally{setLoadingMore(false)}
+  };
+
+  const reportScopeLabel=report=>{
+    const scope=report?.measured?.scope;
+    if(scope?.locations?.length) return scope.locations.map(location=>location.name||location.id).join(', ');
+    if(report?.scope?.type==='location') return locations.find(location=>location.id===report.scope.id)?.name||'Selected location';
+    if(report?.scope?.type==='all-locations') return 'All locations';
+    return 'No location';
+  };
+  const reportModuleLabel=report=>{
+    const scope=report?.measured?.scope;
+    if(scope?.modules?.length) return scope.modules.map(module=>module.name||module.deviceId||module.id).join(', ');
+    if(report?.scope?.type==='module') return modules.find(module=>module.id===report.scope.id)?.name||'Selected module';
+    if(report?.scope?.type==='all-modules') return 'All modules';
+    return 'No module';
+  };
+  const reportPeriodLabel=report=>{
+    const start=report?.period?.startAt;
+    const end=report?.period?.endAt;
+    if(!start&&!end)return 'Reporting period unavailable';
+    return `${formatReadingTimestamp(start)} – ${formatReadingTimestamp(end)}`;
+  };
+
+  const downloadPdf=async report=>{
+    const { jsPDF }=await import('jspdf');
+    const pdfData=buildReportPdfData(report);
+    const pdf=new jsPDF({unit:'pt',format:'a4'});
+    const margin=48;
+    const width=pdf.internal.pageSize.getWidth()-margin*2;
+    const pageHeight=pdf.internal.pageSize.getHeight();
+    const today=new Date();
+    const addFooter=()=>{
+      const pageCount=pdf.getNumberOfPages();
+      for(let page=1;page<=pageCount;page++){
+        pdf.setPage(page);
+        pdf.setDrawColor(220);
+        pdf.line(margin,pageHeight-36,pageHeight?pdf.internal.pageSize.getWidth()-margin:margin,pageHeight-36);
+        pdf.setFont('helvetica','normal');
+        pdf.setFontSize(8);
+        pdf.setTextColor(110);
+        pdf.text(`Generated ${today.toLocaleString()} · SmartAir · Page ${page} of ${pageCount}`,margin,pageHeight-20);
+        pdf.setTextColor(20);
+      }
+    };
+    const ensureSpace=required=>{
+      if(y+required>pageHeight-48){pdf.addPage();y=52}
+    };
+    let y=52;
+    pdf.setFont('helvetica','bold');
+    pdf.setFontSize(10);
+    pdf.setTextColor(57,112,199);
+    pdf.text('SMARTAIR ENVIRONMENTAL REPORT',margin,y); y+=24;
+    pdf.setTextColor(20);
+    pdf.setFont('helvetica','bold');
+    pdf.setFontSize(16);
+    pdf.text(pdfData.title,margin,y); y+=28;
+    pdf.setFont('helvetica','normal');
+    pdf.setFontSize(10);
+    const periodStart=pdfData.period?.startAt;
+    const periodEnd=pdfData.period?.endAt;
+    pdf.text(`Reporting period: ${formatReadingTimestamp(periodStart)} to ${formatReadingTimestamp(periodEnd)}`,margin,y); y+=16;
+    const scopeModules=report.scope?.moduleIds?.length ? `${report.scope.moduleIds.length} module(s)` : 'Selected scope';
+    pdf.text(`Scope: ${scopeModules}`,margin,y); y+=20;
+
+    const measured=report.measured?.measured||{};
+    ensureSpace(150);
+    pdf.setFont('helvetica','bold');
+    pdf.setFontSize(12);
+    pdf.text('Measurement summary',margin,y); y+=16;
+    pdf.setFontSize(9);
+    const tableRows=[
+      ['Sensor','Count','Minimum','Maximum','Average','Unit'],
+      ['Temperature',String(measured.temperature?.count??0),String(measured.temperature?.minimum??'Unavailable'),String(measured.temperature?.maximum??'Unavailable'),String(measured.temperature?.average?.toFixed?.(2)??'Unavailable'),'°C'],
+      ['Humidity',String(measured.humidity?.count??0),String(measured.humidity?.minimum??'Unavailable'),String(measured.humidity?.maximum??'Unavailable'),String(measured.humidity?.average?.toFixed?.(2)??'Unavailable'),'%'],
+      ['MQ-7 CO-related response',String(measured.mq7Raw?.count??0),String(measured.mq7Raw?.minimum??'Unavailable'),String(measured.mq7Raw?.maximum??'Unavailable'),String(measured.mq7Raw?.average?.toFixed?.(2)??'Unavailable'),'raw counts · uncalibrated'],
+      ['MQ-7 voltage',String(measured.mq7Voltage?.count??0),String(measured.mq7Voltage?.minimum??'Unavailable'),String(measured.mq7Voltage?.maximum??'Unavailable'),String(measured.mq7Voltage?.average?.toFixed?.(3)??'Unavailable'),'V'],
+      ['MQ-9 combustible-gas-related response',String(measured.mq9Raw?.count??0),String(measured.mq9Raw?.minimum??'Unavailable'),String(measured.mq9Raw?.maximum??'Unavailable'),String(measured.mq9Raw?.average?.toFixed?.(2)??'Unavailable'),'raw counts · uncalibrated'],
+      ['MQ-9 voltage',String(measured.mq9Voltage?.count??0),String(measured.mq9Voltage?.minimum??'Unavailable'),String(measured.mq9Voltage?.maximum??'Unavailable'),String(measured.mq9Voltage?.average?.toFixed?.(3)??'Unavailable'),'V']
+    ];
+    const columnWidths=[76,36,62,62,62,62];
+    for(let rowIndex=0;rowIndex<tableRows.length;rowIndex++){
+      ensureSpace(18);
+      let x=margin;
+      pdf.setFont('helvetica',rowIndex===0?'bold':'normal');
+      pdf.setFillColor(rowIndex===0?236:255,rowIndex===0?242:255,rowIndex===0?251:255);
+      pdf.rect(margin,y-10,columnWidths.reduce((sum,value)=>sum+value,0),18,'F');
+      tableRows[rowIndex].forEach((value,columnIndex)=>{
+        const text=pdf.splitTextToSize(String(value),columnWidths[columnIndex]-6)[0]||'';
+        pdf.text(text,x+3,y,x===margin?undefined:undefined);
+        x+=columnWidths[columnIndex];
+      });
+      y+=18;
+    }
+
+    const timeSeries=Array.isArray(report.measured?.timeSeries)?report.measured.timeSeries:[];
+    if(timeSeries.length>1){
+      ensureSpace(170);
+      pdf.setFont('helvetica','bold');
+      pdf.setFontSize(12);
+      pdf.text('Historical temperature and humidity',margin,y); y+=12;
+      const chartX=margin;
+      const chartY=y;
+      const chartWidth=width;
+      const chartHeight=120;
+      pdf.setDrawColor(205);pdf.rect(chartX,chartY,chartWidth,chartHeight);
+      const temperaturePoints=timeSeries.filter(item=>typeof item.temperature==='number').map(item=>({time:new Date(item.timestamp).getTime(),value:item.temperature}));
+      const humidityPoints=timeSeries.filter(item=>typeof item.humidity==='number').map(item=>({time:new Date(item.timestamp).getTime(),value:item.humidity}));
+      const drawSeries=(points,color,min,max)=>{
+        if(points.length<2)return;
+        const times=points.map(point=>point.time);
+        const minTime=Math.min(...times),maxTime=Math.max(...times);
+        const range=maxTime===minTime?1:maxTime-minTime;
+        pdf.setDrawColor(...color);
+        for(let index=1;index<points.length;index++){
+          const previous=points[index-1],current=points[index];
+          const x1=chartX+((previous.time-minTime)/range)*chartWidth;
+          const x2=chartX+((current.time-minTime)/range)*chartWidth;
+          const y1=chartY+chartHeight-((previous.value-min)/(max-min||1))*chartHeight;
+          const y2=chartY+chartHeight-((current.value-min)/(max-min||1))*chartHeight;
+          pdf.line(x1,y1,x2,y2);
+        }
+      };
+      if(temperaturePoints.length)drawSeries(temperaturePoints,[220,120,58],-40,80);
+      if(humidityPoints.length)drawSeries(humidityPoints,[57,112,199],0,100);
+      y+=chartHeight+16;
+      pdf.setFont('helvetica','normal');pdf.setFontSize(8);
+      pdf.setTextColor(220,120,58);pdf.text('Temperature (°C)',margin,y);
+      pdf.setTextColor(57,112,199);pdf.text('Humidity (%)',margin+100,y);pdf.setTextColor(20);y+=16;
+    }
+
+    ensureSpace(80);
+    pdf.setFont('helvetica','bold');pdf.setFontSize(12);pdf.text('Complete AI report',margin,y);y+=16;
+    pdf.setFont('helvetica','normal');pdf.setFontSize(9);
+    const content=report.content||'No AI interpretation is stored for this report.';
+    const plain=pdfData.content||content;
+    for(const line of pdf.splitTextToSize(plain,width)){
+      ensureSpace(12);
+      pdf.text(line,margin,y);y+=12;
+    }
+
+    ensureSpace(90);
+    pdf.setFont('helvetica','bold');pdf.setFontSize(11);pdf.text('Data quality and scientific limitations',margin,y);y+=16;
+    pdf.setFont('helvetica','normal');pdf.setFontSize(9);
+    const data=report.measured?.dataQuality;
+    const disclosure=data
+      ? `${data.readingCount} timestamped readings across ${data.moduleCount} module(s). ${data.missingTimestampCount} readings lacked usable timestamps. Missing data is not interpolated or invented.`
+      : 'No data-quality summary was stored.';
+    for(const line of pdf.splitTextToSize(`${disclosure} ${pdfData.disclaimer} Temperature and humidity alone do not establish indoor safety. Forecasts are only valid when the report content supports sufficient historical coverage.`,width)){
+      ensureSpace(12);pdf.text(line,margin,y);y+=12;
+    }
+    addFooter();
+    pdf.save(`smartair-report-${report.id}.pdf`);
+  };
+
   return <>
-    <div className="toolbar"><div><h2>AI Reports</h2><p>Saved reports from Firestore</p></div></div>
-    {error&&<div className="form-error" role="alert">{error}</div>}
-    <div className="panel report-output">
-      {loading?<div className="empty-state"><div className="spinner"/><h3>Loading saved reports…</h3></div>:
-       reports.length?<div className="report-list">{reports.map(report=><article className="report-content" key={report.id}>
-         <div className="report-badge">SAVED FIRESTORE REPORT</div>
-         <h3>{report.title||'Untitled report'}</h3>
-         <span>{formatReadingTimestamp(report.createdAt)}{report.period?` · ${report.period}`:''}</span>
-         {report.summary&&<><h4>Summary</h4><p>{report.summary}</p></>}
-         {report.forecast&&<><h4>Forecast</h4><p>{report.forecast}</p></>}
-         {report.limitations&&<><h4>Limitations</h4><p>{report.limitations}</p></>}
-       </article>)}</div>:
-       <div className="empty-state"><FileText size={38}/><h3>No saved reports</h3><p>There are no report records in your Firestore account. AI report generation is not configured.</p></div>}
+    <div className="toolbar"><div><h2>AI Reports</h2><p>Measured Firestore data and server-side AI interpretation</p></div></div>
+    <div className="panel report-form">
+      <h3>Generate report</h3>
+      <div className="filter-row">
+        <select aria-label="Report scope" value={scopeId?`${scopeType}:${scopeId}`:scopeType} onChange={event=>{const [type,id]=event.target.value.split(':');setScopeType(type||event.target.value);setScopeId(id||'')}}>
+          <option value="all-locations">All locations</option>
+          {locations.map(location=><option key={location.id} value={`location:${location.id}`}>Location: {location.name}</option>)}
+          <option value="all-modules">All modules</option>
+          {modules.map(module=><option key={module.id} value={`module:${module.id}`}>Module: {module.name}</option>)}
+        </select>
+        <select aria-label="Report period" value={period} onChange={event=>setPeriod(event.target.value)}>
+          <option value="24h">Last 24 hours</option>
+          <option value="7d">Last 7 days</option>
+          <option value="30d">Last 30 days</option>
+        </select>
+        <button type="button" className="primary-button" onClick={generate} disabled={generating||!user?.uid||((scopeType==='module'||scopeType==='location')&&!scopeId)}>{generating?'Generating…':'Generate report'}</button>
+      </div>
+      <small className="phase-note">Reports use only stored readings. Predictions are omitted or limited when data is insufficient. The backend must have SMARTAIR_AI_PROVIDER=gemini, SMARTAIR_AI_API_KEY and SMARTAIR_AI_MODEL configured.</small>
     </div>
+    {error&&<div className="form-error" role="alert">{error}</div>}
+    {success&&<div className="auth-message" role="status">{success}</div>}
+    {loading?<div className="panel report-output"><div className="empty-state"><div className="spinner"/><h3>Loading saved reports…</h3></div></div>:
+     !reports.length?<div className="panel report-output"><div className="empty-state"><FileText size={38}/><h3>No saved reports</h3><p>Generate a report to save the first record in your Firestore account.</p></div></div>:
+     <>
+       <section className="panel latest-report-panel">
+         <div className="panel-header"><div><h3>Latest report</h3><p>Most recently generated saved report</p></div><div className="report-badge">LATEST</div></div>
+         <article className="latest-report-card">
+           <h3>{reports[0].title||'Untitled report'}</h3>
+           <div className="report-meta-grid">
+             <span><small>Location</small><strong>{reportScopeLabel(reports[0])}</strong></span>
+             <span><small>Module</small><strong>{reportModuleLabel(reports[0])}</strong></span>
+             <span><small>Generated</small><strong>{formatReadingTimestamp(reports[0].createdAt)}</strong></span>
+             <span><small>Reporting period</small><strong>{reportPeriodLabel(reports[0])}</strong></span>
+           </div>
+           <div className="report-card-actions">
+             <button type="button" className="primary-button" onClick={()=>setSelectedReport(reports[0])}>View full report</button>
+             <button type="button" className="secondary-button" onClick={()=>downloadPdf(reports[0])}>Download PDF</button>
+           </div>
+         </article>
+       </section>
+       <section className="panel previous-reports-panel">
+         <div className="panel-header"><div><h3>Previous reports</h3><p>{Math.max(reports.length-1,0)} older saved report(s)</p></div></div>
+         {reports.length>1?<div className="report-history-list">
+           {reports.slice(1).map(report=><article className="report-history-row" key={report.id}>
+             <div className="report-history-main">
+               <h4>{report.title||'Untitled report'}</h4>
+               <span>{reportScopeLabel(report)} · {reportModuleLabel(report)}</span>
+             </div>
+             <div className="report-history-dates">
+               <span>{formatReadingTimestamp(report.createdAt)}</span>
+               <small>{reportPeriodLabel(report)}</small>
+             </div>
+             <div className="report-history-actions">
+               <button type="button" className="text-button" onClick={()=>setSelectedReport(report)}>View</button>
+               <button type="button" className="text-button" onClick={()=>downloadPdf(report)}>PDF</button>
+             </div>
+           </article>)}
+         </div>:<div className="empty-state report-history-empty"><h3>No previous reports</h3><p>Older generated reports will appear here.</p></div>}
+         {hasMore&&<div className="report-load-more"><button type="button" className="secondary-button" onClick={loadMore} disabled={loadingMore}>{loadingMore?'Loading…':'Load more reports'}</button></div>}
+       </section>
+     </>}
+    <Modal open={Boolean(selectedReport)} onClose={()=>setSelectedReport(null)} title={selectedReport?.title||'Report details'} subtitle={selectedReport?`${reportScopeLabel(selectedReport)} · ${reportModuleLabel(selectedReport)} · ${reportPeriodLabel(selectedReport)}`:''} className="smartair-report-modal">
+      {selectedReport&&<>
+        <div className="smartair-report-detail">
+          <div className="report-detail-meta"><span>Generated {formatReadingTimestamp(selectedReport.createdAt)}</span><span>{reportPeriodLabel(selectedReport)}</span></div>
+          {selectedReport.content&&<ReportMarkdown content={selectedReport.content}/>}
+          {selectedReport.measured?.dataQuality&&<section><h4>Data quality and limitations</h4><p>{selectedReport.measured.dataQuality.readingCount} timestamped readings across {selectedReport.measured.dataQuality.moduleCount} modules. {selectedReport.measured.dataQuality.missingTimestampCount} readings lacked usable timestamps. MQ-7 and MQ-9 values are raw counts/voltage and are not calibrated ppm.</p></section>}
+        </div>
+        <div className="smartair-modal-footer"><button type="button" className="secondary-button" onClick={()=>setSelectedReport(null)}>Close</button><button type="button" className="primary-button" onClick={()=>downloadPdf(selectedReport)}>Download PDF</button></div>
+      </>}
+    </Modal>
   </>;
 }
 
 function Alerts() {
   const {modules,locations}=useData();
   const {user,firebaseConfigured}=useAuth();
+  const setNotificationCount=useContext(AlertNotificationContext);
   const [alerts,setAlerts]=useState([]);
   const [rules,setRules]=useState([]);
+  const [summary,setSummary]=useState({active:0,critical:0,acknowledged:0,resolved:0,unread:0});
   const [loading,setLoading]=useState(true);
   const [saving,setSaving]=useState(false);
   const [error,setError]=useState('');
   const [ruleError,setRuleError]=useState('');
   const [severity,setSeverity]=useState('all');
+  const [status,setStatus]=useState('all');
   const [moduleFilter,setModuleFilter]=useState('all');
   const [locationFilter,setLocationFilter]=useState('all');
   const [ruleOpen,setRuleOpen]=useState(false);
-  const [ruleForm,setRuleForm]=useState({parameter:'temperature',operator:'above',threshold:'',moduleId:'all'});
-  const parameters=[
-    {key:'temperature',label:'Temperature',unit:'°C'},
-    {key:'humidity',label:'Humidity',unit:'%'},
-    {key:'mq7Raw',label:'MQ-7 raw reading',unit:'raw counts'},
-    {key:'mq9Raw',label:'MQ-9 raw reading',unit:'raw counts'}
+  const [editingRule,setEditingRule]=useState(null);
+  const [actionId,setActionId]=useState('');
+  const [hasMore,setHasMore]=useState(false);
+  const [nextCursor,setNextCursor]=useState(null);
+  const [reload,setReload]=useState(0);
+  const [ruleForm,setRuleForm]=useState({
+    name:'',
+    type:'threshold',
+    sensor:'temperature',
+    operator:'above',
+    threshold:'',
+    moduleScope:'all',
+    moduleId:'',
+    locationScope:'all',
+    locationId:'',
+    severity:'high',
+    persistenceCount:'2',
+    cooldownMinutes:'5'
+  });
+  const thresholdSensors=[
+    ['temperature','Temperature','°C'],
+    ['humidity','Humidity','%'],
+    ['mq7Raw','MQ-7 CO-related response','raw counts · uncalibrated'],
+    ['mq7Voltage','MQ-7 voltage','V'],
+    ['mq9Raw','MQ-9 combustible-gas-related response','raw counts · uncalibrated'],
+    ['mq9Voltage','MQ-9 voltage','V']
+  ];
+  const healthSensors=[
+    ['temperature','DHT22 temperature'],
+    ['humidity','DHT22 humidity'],
+    ['ads1115','ADS1115'],
+    ['mq7','MQ-7'],
+    ['mq9','MQ-9']
   ];
 
   useEffect(()=>{
@@ -706,105 +1176,211 @@ function Alerts() {
     setError('');
     setLoading(true);
     let active=true;
-    let readyCount=0;
-    const ready=()=>{readyCount+=1;if(readyCount===2)setLoading(false)};
-    const handleError=label=>loadError=>{
-      if(!active)return;
-      setError(`${label} could not be loaded from Firestore: ${loadError.message}`);
-      setLoading(false);
+    const load=async()=>{
+      try{
+        const [page,ruleItems,counts]=await Promise.all([
+          listAlerts(user,{
+            limit:50,
+            severity,
+            status,
+            moduleId:moduleFilter,
+            locationId:locationFilter
+          }),
+          listAlertRules(user),
+          getAlertSummary(user)
+        ]);
+        if(!active)return;
+        setAlerts(page.alerts);
+        setHasMore(page.hasMore);
+        setNextCursor(page.nextCursor);
+        setRules(ruleItems);
+        setSummary(counts);
+        setNotificationCount(counts.unread);
+      }catch(loadError){
+        if(active)setError(`Alerts could not be loaded from the SmartAir API: ${loadError.message}`);
+      }finally{
+        if(active)setLoading(false);
+      }
     };
-    let unsubscribeAlerts;
-    let unsubscribeRules;
-    try{
-      unsubscribeAlerts=subscribeUserAlerts(user.uid,items=>{if(active){setAlerts(items);ready()}},handleError('Alerts'));
-      unsubscribeRules=subscribeUserAlertRules(user.uid,items=>{if(active){setRules(items);ready()}},handleError('Alert rules'));
-    }catch(loadError){
-      setError(`Alerts could not be loaded from Firestore: ${loadError.message}`);
-      setLoading(false);
-    }
-    return()=>{active=false;unsubscribeAlerts?.();unsubscribeRules?.()};
-  },[user?.uid,firebaseConfigured]);
+    void load();
+    return()=>{active=false};
+  },[user?.uid,firebaseConfigured,severity,status,moduleFilter,locationFilter,reload]);
 
   const markRead=async id=>{
-    try{await markUserAlertRead(id)}catch(actionError){setError(`Alert could not be marked as read: ${actionError.message}`)}
+    setActionId(id);
+    try{await markAlertRead(id,user);setReload(value=>value+1)}catch(actionError){setError(`Alert could not be marked as read: ${actionError.message}`)}
+    finally{setActionId('')}
   };
   const markAll=async()=>{
-    try{await Promise.all(alerts.filter(item=>!item.isRead).map(item=>markUserAlertRead(item.id)))}catch(actionError){setError(`Alerts could not be marked as read: ${actionError.message}`)}
+    const unread=alerts.filter(item=>!item.isRead);
+    try{
+      await Promise.all(unread.map(item=>markAlertRead(item.id,user)));
+      setReload(value=>value+1);
+    }catch(actionError){setError(`Alerts could not be marked as read: ${actionError.message}`)}
   };
   const toggleRule=async rule=>{
-    try{await updateUserAlertRule(rule.id,{enabled:!rule.enabled})}catch(actionError){setError(`Alert rule could not be updated: ${actionError.message}`)}
+    try{await updateAlertRule(rule.id,{enabled:!rule.enabled},user);setReload(value=>value+1)}catch(actionError){setError(`Alert rule could not be updated: ${actionError.message}`)}
+  };
+  const archiveRule=async rule=>{
+    if(!window.confirm(`Archive "${rule.name}"?`))return;
+    try{await archiveAlertRule(rule.id,user);setReload(value=>value+1)}catch(actionError){setError(`Alert rule could not be archived: ${actionError.message}`)}
+  };
+  const editRule=rule=>{
+    setEditingRule(rule);
+    setRuleForm({
+      name:rule.name||'',
+      type:rule.type||'threshold',
+      sensor:rule.sensor||'temperature',
+      operator:rule.operator||'above',
+      threshold:rule.threshold==null?'':String(rule.threshold),
+      moduleScope:rule.moduleScope||'all',
+      moduleId:rule.moduleId||'',
+      locationScope:rule.locationScope||'all',
+      locationId:rule.locationId||'',
+      severity:rule.severity||'medium',
+      persistenceCount:String(rule.persistenceCount||2),
+      cooldownMinutes:String(Math.floor((rule.cooldownMs||0)/60_000))
+    });
+    setRuleError('');
+    setRuleOpen(true);
+  };
+  const runAlertAction=async(action,id)=>{
+    setActionId(id);
+    try{
+      if(action==='acknowledge')await acknowledgeAlert(id,user);
+      else await resolveAlert(id,user);
+      setReload(value=>value+1);
+    }catch(actionError){setError(`Alert could not be ${action}d: ${actionError.message}`)}
+    finally{setActionId('')}
   };
   const createRule=async event=>{
     event.preventDefault();
+    const isThreshold=ruleForm.type==='threshold';
+    const isHealth=ruleForm.type==='sensor_health';
+    const selectedThreshold=thresholdSensors.find(([key])=>key===ruleForm.sensor);
     const threshold=Number(ruleForm.threshold);
-    if(!Number.isFinite(threshold)){setRuleError('Enter a valid numeric threshold.');return}
-    if(ruleForm.moduleId!=='all'&&!modules.some(module=>module.id===ruleForm.moduleId)){
+    if(isThreshold&&(!Number.isFinite(threshold)||ruleForm.threshold==='')){setRuleError('Enter a valid numeric threshold.');return}
+    if(ruleForm.moduleScope==='module'&&!modules.some(module=>module.id===ruleForm.moduleId)){
       setRuleError('Select a module from your Firestore account.');
       return;
     }
-    const parameter=parameters.find(item=>item.key===ruleForm.parameter);
+    if(ruleForm.locationScope==='location'&&!locations.some(location=>location.id===ruleForm.locationId)){
+      setRuleError('Select a location from your Firestore account.');
+      return;
+    }
+    const sensorLabel=isThreshold
+      ? selectedThreshold?.[1]
+      : isHealth?healthSensors.find(([key])=>key===ruleForm.sensor)?.[1]:'Device';
+    const operator=isThreshold?ruleForm.operator:isHealth?'unhealthy':'offline';
+    const unit=isThreshold?selectedThreshold?.[2]:null;
+    const thresholdValue=isThreshold?threshold:null;
     setSaving(true);
     setRuleError('');
     try{
-      await createUserAlertRule(user.uid,{
-        name:`${parameter.label} ${ruleForm.operator} ${threshold} ${parameter.unit}`,
-        parameter:parameter.key,
-        operator:ruleForm.operator,
-        threshold,
-        moduleId:ruleForm.moduleId==='all'?null:ruleForm.moduleId,
-        enabled:true
-      });
+      const rulePayload={
+        name:ruleForm.name.trim()||(isThreshold
+          ?`${sensorLabel} ${operator} ${thresholdValue} ${unit}`
+          :isHealth?`${sensorLabel} health alert`:'Module offline alert'),
+        type:ruleForm.type,
+        sensor:ruleForm.type==='device_offline'?'device':ruleForm.sensor,
+        moduleScope:ruleForm.moduleScope,
+        moduleId:ruleForm.moduleScope==='module'?ruleForm.moduleId:null,
+        locationScope:ruleForm.locationScope,
+        locationId:ruleForm.locationScope==='location'?ruleForm.locationId:null,
+        operator,
+        threshold:thresholdValue,
+        unit,
+        severity:ruleForm.severity,
+        enabled:editingRule?editingRule.enabled:true,
+        persistenceCount:ruleForm.type==='device_offline'?1:Math.max(2,Number(ruleForm.persistenceCount)||2),
+        cooldownMs:Math.max(0,Number(ruleForm.cooldownMinutes)||0)*60_000
+      };
+      if(editingRule)await updateAlertRule(editingRule.id,rulePayload,user);
+      else await createAlertRule(rulePayload,user);
       setRuleOpen(false);
+      setEditingRule(null);
       setRuleForm(current=>({...current,threshold:''}));
-    }catch(saveError){setRuleError(`Alert rule could not be saved: ${saveError.message}`)}
+      setReload(value=>value+1);
+    }catch(saveError){setRuleError(`Alert rule could not be ${editingRule?'updated':'saved'}: ${saveError.message}`)}
     finally{setSaving(false)}
   };
-  const visible=alerts.filter(item=>
-    (severity==='all'||String(item.severity||'').toLowerCase()===severity.toLowerCase())
-    &&(moduleFilter==='all'||item.moduleId===moduleFilter)
-    &&(locationFilter==='all'||item.locationId===locationFilter)
-  );
-  const unreadCount=alerts.filter(item=>!item.isRead).length;
+  const loadMore=async()=>{
+    if(!nextCursor)return;
+    try{
+      const page=await listAlerts(user,{
+        limit:50,
+        cursor:nextCursor,
+        severity,
+        status,
+        moduleId:moduleFilter,
+        locationId:locationFilter
+      });
+      setAlerts(current=>[...current,...page.alerts]);
+      setHasMore(page.hasMore);
+      setNextCursor(page.nextCursor);
+    }catch(loadError){setError(`More alerts could not be loaded: ${loadError.message}`)}
+  };
+  const unreadCount=summary.unread;
   return <>
-    <div className="toolbar"><div><h2>Alerts</h2><p>Alert records and rules from Firestore</p></div><button className="primary-button" onClick={()=>{setError('');setRuleError('');setRuleOpen(true)}} disabled={!user}><Plus size={18}/>Configure rule</button></div>
+    <div className="toolbar"><div><h2>Alerts</h2><p>Persistent alerts evaluated from authenticated readings and device status</p></div><button className="primary-button" onClick={()=>{setEditingRule(null);setRuleForm({name:'',type:'threshold',sensor:'temperature',operator:'above',threshold:'',moduleScope:'all',moduleId:'',locationScope:'all',locationId:'',severity:'high',persistenceCount:'2',cooldownMinutes:'5'});setError('');setRuleError('');setRuleOpen(true)}} disabled={!user}><Plus size={18}/>Configure rule</button></div>
     {error&&<div className="form-error" role="alert">{error}</div>}
-    {loading?<div className="empty-state"><div className="spinner"/><h3>Loading alerts…</h3></div>:<div className="filter-row alert-filters">
-      <select aria-label="Alert severity" value={severity} onChange={event=>setSeverity(event.target.value)}><option value="all">All severity</option><option value="high">High</option><option value="medium">Medium</option><option value="low">Low</option></select>
+    <div className="alert-summary-grid">
+      <div className="panel"><span>Active</span><strong>{summary.active}</strong></div>
+      <div className="panel"><span>Critical</span><strong>{summary.critical}</strong></div>
+      <div className="panel"><span>Acknowledged</span><strong>{summary.acknowledged}</strong></div>
+      <div className="panel"><span>Unread</span><strong>{summary.unread}</strong></div>
+    </div>
+    <div className="filter-row alert-filters">
+      <select aria-label="Alert status" value={status} onChange={event=>setStatus(event.target.value)}><option value="all">All statuses</option><option value="active">Active</option><option value="acknowledged">Acknowledged</option><option value="resolved">Resolved</option></select>
+      <select aria-label="Alert severity" value={severity} onChange={event=>setSeverity(event.target.value)}><option value="all">All severity</option><option value="critical">Critical</option><option value="high">High</option><option value="medium">Medium</option><option value="low">Low</option></select>
       <select aria-label="Alert module" value={moduleFilter} onChange={event=>setModuleFilter(event.target.value)}><option value="all">All modules</option>{modules.map(module=><option key={module.id} value={module.id}>{module.name}</option>)}</select>
       <select aria-label="Alert location" value={locationFilter} onChange={event=>setLocationFilter(event.target.value)}><option value="all">All locations</option>{locations.map(location=><option key={location.id} value={location.id}>{location.name}</option>)}</select>
-      <button className="secondary-button" onClick={markAll} disabled={!unreadCount}>Mark all read</button>
-    </div>}
-    {!loading&&<div className="alert-layout">
-      <div className="panel"><div className="panel-header"><div><h3>Recent alerts</h3><p>{unreadCount} unread</p></div></div>
-        <div className="alert-list">{visible.length?visible.map(item=>{
+      <button className="secondary-button" onClick={markAll} disabled={!unreadCount||loading}>Mark visible read</button>
+    </div>
+    {loading?<div className="empty-state"><div className="spinner"/><h3>Loading alerts…</h3></div>:<div className="alert-layout">
+      <div className="panel"><div className="panel-header"><div><h3>Recent alerts</h3><p>{unreadCount} unread across your account</p></div></div>
+        <div className="alert-list">{alerts.length?alerts.map(item=>{
           const module=modules.find(candidate=>candidate.id===item.moduleId);
           const location=locations.find(candidate=>candidate.id===item.locationId);
           const level=String(item.severity||'').toLowerCase();
           return <div className={item.isRead?'alert-row':'alert-row unread'} key={item.id}>
             <div className={`alert-severity ${level}`}><AlertTriangle size={18}/></div>
-            <div className="alert-main"><div><strong>{item.parameter||'Alert'}</strong><span className={`severity-pill ${level}`}>{item.severity||'Unspecified'}</span></div>
-              <p>{module?.name||'Module unavailable'} · {location?.name||'Location unavailable'}</p>
-              <small>Observed: {item.observedValue??'Unavailable'} · Threshold: {item.threshold??'Unavailable'} · {formatReadingTimestamp(item.createdAt)}</small>
+            <div className="alert-main"><div><strong>{item.title||item.sensor||'Alert'}</strong><span className={`severity-pill ${level}`}>{item.severity||'Unspecified'}</span><span className={`alert-status ${item.status}`}>{item.status}</span></div>
+              <p>{module?.name||item.deviceId||'Module unavailable'} · {location?.name||'Location unavailable'}</p>
+              <small>{item.message||'No additional alert details.'} · {formatReadingTimestamp(item.lastTriggeredAt||item.createdAt)}</small>
             </div>
-            {!item.isRead&&<button className="text-button" onClick={()=>markRead(item.id)}>Mark read</button>}
+            <div className="alert-actions">
+              {!item.isRead&&<button className="text-button" disabled={actionId===item.id} onClick={()=>markRead(item.id)}>Mark read</button>}
+              {item.status==='active'&&<button className="text-button" disabled={actionId===item.id} onClick={()=>runAlertAction('acknowledge',item.id)}>Acknowledge</button>}
+              {item.status!=='resolved'&&<button className="text-button" disabled={actionId===item.id} onClick={()=>runAlertAction('resolve',item.id)}>Resolve</button>}
+            </div>
           </div>;
-        }):<div className="empty-state"><h3>{alerts.length?'No matching alerts':'No alerts recorded'}</h3><p>{alerts.length?'Change the filters to see other alert records.':'No alert records are stored in Firestore for this account.'}</p></div>}</div>
+        }):<div className="empty-state"><h3>No matching alerts</h3><p>{status==='active'?'No active alert records match these filters.':'No alert records match these filters.'}</p></div>}
+          {hasMore&&<div className="load-more"><button className="secondary-button" onClick={loadMore}>Load more</button></div>}
+        </div>
       </div>
-      <div className="panel rules-panel"><h3>Alert rules</h3>{rules.length?rules.map(rule=><div className="rule-row" key={rule.id}>
-        <span>{rule.name||'Unnamed rule'}{rule.moduleId&&<small>{modules.find(module=>module.id===rule.moduleId)?.name||'Module unavailable'}</small>}</span>
-        <label className="toggle"><input aria-label={`Enable ${rule.name||'alert rule'}`} type="checkbox" checked={Boolean(rule.enabled)} onChange={()=>toggleRule(rule)}/><i /></label>
+      <div className="panel rules-panel"><div className="panel-header"><div><h3>Alert rules</h3><p>Thresholds, sensor health and offline status</p></div></div>{rules.length?rules.map(rule=><div className="rule-row" key={rule.id}>
+        <span>{rule.name||'Unnamed rule'}<small>{rule.type?.replace('_',' ')||'threshold'}{rule.moduleId?` · ${modules.find(module=>module.id===rule.moduleId)?.name||'Module unavailable'}`:''}</small></span>
+        <div className="rule-actions"><label className="toggle"><input aria-label={`Enable ${rule.name||'alert rule'}`} type="checkbox" checked={Boolean(rule.enabled)} onChange={()=>toggleRule(rule)}/><i /></label><button className="text-button" onClick={()=>editRule(rule)}>Edit</button><button className="text-button" onClick={()=>archiveRule(rule)}>Archive</button></div>
       </div>):<div className="empty-state"><p>No alert rules configured.</p></div>}</div>
     </div>}
-    <Modal open={ruleOpen} onClose={()=>setRuleOpen(false)} title="Configure alert rule" subtitle="Rules are saved to your authenticated Firestore account." className="smartair-small-modal">
+    <Modal open={ruleOpen} onClose={()=>{setRuleOpen(false);setEditingRule(null)}} title={editingRule?'Edit alert rule':'Configure alert rule'} subtitle="Rules are evaluated from authenticated readings and authoritative module status." className="smartair-small-modal">
       <form onSubmit={createRule}>
         <div className="form-grid">
-          <label>Sensor parameter<select value={ruleForm.parameter} onChange={event=>setRuleForm(current=>({...current,parameter:event.target.value}))}>{parameters.map(parameter=><option key={parameter.key} value={parameter.key}>{parameter.label}</option>)}</select></label>
-          <label>Condition<select value={ruleForm.operator} onChange={event=>setRuleForm(current=>({...current,operator:event.target.value}))}><option value="above">Above</option><option value="below">Below</option></select></label>
-          <label>Threshold<input type="number" step="any" value={ruleForm.threshold} onChange={event=>setRuleForm(current=>({...current,threshold:event.target.value}))} required /></label>
-          <label>Module<select value={ruleForm.moduleId} onChange={event=>setRuleForm(current=>({...current,moduleId:event.target.value}))}><option value="all">All modules</option>{modules.map(module=><option key={module.id} value={module.id}>{module.name}</option>)}</select></label>
+          <label>Rule name<input aria-label="Rule name" value={ruleForm.name} maxLength="120" onChange={event=>setRuleForm(current=>({...current,name:event.target.value}))} placeholder="Optional descriptive name"/></label>
+          <label>Alert type<select aria-label="Alert type" value={ruleForm.type} onChange={event=>setRuleForm(current=>({...current,type:event.target.value,sensor:event.target.value==='sensor_health'?'ads1115':event.target.value==='threshold'?'temperature':current.sensor}))}><option value="threshold">Measurement threshold</option><option value="sensor_health">Sensor health</option><option value="device_offline">Module offline</option></select></label>
+          {ruleForm.type==='threshold'&&<><label>Measurement<select aria-label="Measurement" value={ruleForm.sensor} onChange={event=>setRuleForm(current=>({...current,sensor:event.target.value}))}>{thresholdSensors.map(([key,label])=><option key={key} value={key}>{label}</option>)}</select></label><label>Condition<select value={ruleForm.operator} onChange={event=>setRuleForm(current=>({...current,operator:event.target.value}))}><option value="above">Above</option><option value="below">Below</option></select></label><label>Threshold ({thresholdSensors.find(([key])=>key===ruleForm.sensor)?.[2]})<input type="number" step="any" value={ruleForm.threshold} onChange={event=>setRuleForm(current=>({...current,threshold:event.target.value}))} required /></label></>}
+          {ruleForm.type==='sensor_health'&&<label>Sensor<select aria-label="Sensor health condition" value={ruleForm.sensor} onChange={event=>setRuleForm(current=>({...current,sensor:event.target.value}))}>{healthSensors.map(([key,label])=><option key={key} value={key}>{label}</option>)}</select></label>}
+          <label>Severity<select value={ruleForm.severity} onChange={event=>setRuleForm(current=>({...current,severity:event.target.value}))}><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option><option value="critical">Critical</option></select></label>
+          {ruleForm.type!=='device_offline'&&<label>Consecutive observations<input aria-label="Consecutive observations" type="number" min="2" max="10" value={ruleForm.persistenceCount} onChange={event=>setRuleForm(current=>({...current,persistenceCount:event.target.value}))} required /></label>}
+          <label>Cooldown (minutes)<input aria-label="Cooldown minutes" type="number" min="0" max="1440" value={ruleForm.cooldownMinutes} onChange={event=>setRuleForm(current=>({...current,cooldownMinutes:event.target.value}))}/></label>
+          <label>Module scope<select aria-label="Module scope" value={ruleForm.moduleScope} onChange={event=>setRuleForm(current=>({...current,moduleScope:event.target.value,moduleId:''}))}><option value="all">All modules</option><option value="module">One module</option></select></label>
+          {ruleForm.moduleScope==='module'&&<label>Module<select aria-label="Rule module" value={ruleForm.moduleId} onChange={event=>setRuleForm(current=>({...current,moduleId:event.target.value}))} required><option value="">Select module</option>{modules.filter(module=>!module.archived&&!module.disabled).map(module=><option key={module.id} value={module.id}>{module.name}</option>)}</select></label>}
+          <label>Location scope<select aria-label="Location scope" value={ruleForm.locationScope} onChange={event=>setRuleForm(current=>({...current,locationScope:event.target.value,locationId:''}))}><option value="all">All locations</option><option value="location">One location</option></select></label>
+          {ruleForm.locationScope==='location'&&<label>Location<select aria-label="Rule location" value={ruleForm.locationId} onChange={event=>setRuleForm(current=>({...current,locationId:event.target.value}))} required><option value="">Select location</option>{locations.filter(location=>!location.archived).map(location=><option key={location.id} value={location.id}>{location.name}</option>)}</select></label>}
         </div>
         {ruleError&&<div className="form-error" role="alert">{ruleError}</div>}
-        <div className="smartair-modal-footer"><button type="button" className="secondary-button" onClick={()=>setRuleOpen(false)}>Cancel</button><button className="primary-button" type="submit" disabled={saving}>{saving?'Saving…':'Save rule'}</button></div>
+        <div className="smartair-modal-footer"><button type="button" className="secondary-button" onClick={()=>{setRuleOpen(false);setEditingRule(null)}}>Cancel</button><button className="primary-button" type="submit" disabled={saving}>{saving?'Saving…':editingRule?'Save changes':'Save rule'}</button></div>
       </form>
     </Modal>
   </>;
@@ -812,6 +1388,9 @@ function Alerts() {
 
 function Settings() {
   const {user,updateAccountProfile,firebaseConfigured}=useAuth();
+  const usagePolicy=useFirestoreUsagePolicy();
+  const [serverUsage,setServerUsage]=useState(null);
+  const [serverUsageError,setServerUsageError]=useState('');
   const [displayName,setDisplayName]=useState(user?.displayName||'');
   const [dark,setDark]=useState(()=>localStorage.getItem('smartair_theme')==='dark');
   const [prefs,setPrefs]=useState(null);
@@ -820,6 +1399,14 @@ function Settings() {
   const [prefsError,setPrefsError]=useState('');
   const [profileError,setProfileError]=useState('');
   const [message,setMessage]=useState('');
+  const refreshServerUsage=usePollingTask(async({signal,isActive})=>{
+    try{
+      const estimate=await getFirestoreUsageEstimate(user,{signal});
+      if(isActive()){setServerUsage(estimate);setServerUsageError('')}
+    }catch(error){
+      if(error?.name!=='AbortError'&&isActive())setServerUsageError(error.message);
+    }
+  },user?.uid||'',{enabled:Boolean(user?.uid),intervalMs:0});
   const setTheme=value=>{setDark(value);localStorage.setItem('smartair_theme',value?'dark':'light');document.querySelector('.app')?.classList.toggle('dark',value);window.dispatchEvent(new CustomEvent('smartair-theme-change',{detail:value?'dark':'light'}))};
   useEffect(()=>{
     setDisplayName(user?.displayName||'');
@@ -872,6 +1459,14 @@ function Settings() {
           <button className="primary-button" style={{marginTop:14}} onClick={savePrefs}>Save preferences</button>
         </>}
       </div>
+    </div>
+    <div className="panel settings-card usage-estimate-panel">
+      <div className="panel-header"><div><h3>Firestore usage estimates</h3><p>Application-side estimates only; Firebase Console remains the billing source of truth.</p></div><button type="button" className="secondary-button" onClick={refreshServerUsage} disabled={!user}><RefreshCw size={15}/>Refresh estimate</button></div>
+      <div className="usage-estimate-grid">
+        <div><strong>Browser tab</strong><small>Resets at UTC day boundary; does not include backend API operations.</small><span>{usagePolicy.documentReadsEstimated.toLocaleString()} estimated reads · {usagePolicy.documentWritesEstimated.toLocaleString()} writes · {usagePolicy.documentDeletesEstimated.toLocaleString()} deletes</span><span>{usagePolicy.queryExecutions.toLocaleString()} query executions · {usagePolicy.percentUsed}% of configured estimate limit · {usagePolicy.level.replace(/_/g,' ')}</span></div>
+        <div><strong>Backend process</strong><small>{serverUsage?.source||'Not loaded'} · in-memory counter; process restart resets it.</small>{serverUsageError?<span className="form-error" role="alert">{serverUsageError}</span>:serverUsage?<><span>{serverUsage.documentReadsEstimated.toLocaleString()} estimated reads · {serverUsage.documentWritesEstimated.toLocaleString()} writes · {serverUsage.documentDeletesEstimated.toLocaleString()} deletes</span><span>{serverUsage.queryExecutions.toLocaleString()} query executions · {serverUsage.queriesWithoutReadEstimate.toLocaleString()} queries without a document-read estimate · {serverUsage.percentUsed}% · {serverUsage.level.replace(/_/g,' ')}</span></>:<span>Loading backend estimate…</span>}</div>
+      </div>
+      <p className="history-notice">Query executions are not equivalent to billed reads. These partial application-side counters may differ from actual Firebase billing metrics.</p>
     </div>
   </>;
 }

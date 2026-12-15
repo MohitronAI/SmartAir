@@ -31,7 +31,7 @@ jest.mock('recharts', () => {
     Legend: EmptyChartPart
   };
 });
-import App, { AuthPage, readingDisplayLabel, SensorHealthPanel, TrendChart } from './App';
+import App, { AuthPage, buildReportPdfData, getNewReadingModuleIds, readingDisplayLabel, ReportMarkdown, sortReportsNewestFirst, stripMarkdownForPdf, SensorHealthPanel, TrendChart } from './App';
 import { AuthProvider } from './context/AuthContext';
 
 beforeEach(() => {
@@ -147,6 +147,71 @@ test('chart markers stay visible for one reading and use each series color', () 
   expect(firstSeries).toHaveAttribute('data-connect-nulls','false');
   expect(secondSeries).toHaveAttribute('data-dot-fill','#ef8c52');
   expect(secondSeries).toHaveAttribute('data-dot-stroke','#ef8c52');
+});
+
+test('fresh-reading indicator ignores initial load and unchanged readings', () => {
+  expect(getNewReadingModuleIds({}, {
+    'module-1': { id: 'reading-1', timestamp: '2026-12-14T18:00:00.000Z' }
+  })).toEqual([]);
+  expect(getNewReadingModuleIds({
+    'module-1': { id: 'reading-1', timestamp: '2026-12-14T18:00:00.000Z' }
+  }, {
+    'module-1': { id: 'reading-1', timestamp: '2026-12-14T18:00:00.000Z' }
+  })).toEqual([]);
+});
+
+test('saved report history sorts newest first and preserves older entries', () => {
+  const reports=sortReportsNewestFirst([
+    {id:'old',createdAt:'2026-12-13T10:00:00.000Z'},
+    {id:'new',createdAt:{_seconds:Date.parse('2026-12-14T10:00:00.000Z')/1000,_nanoseconds:0}},
+    {id:'missing',createdAt:null}
+  ]);
+  expect(reports.map(report=>report.id)).toEqual(['new','old','missing']);
+});
+
+test('report Markdown renders headings, bold text, lists and tables safely', () => {
+  render(<ReportMarkdown content={'## Executive summary\n\n**Temperature is within this series.**\n\n- Item one\n- Item two\n\n| Sensor | Value |\n|---|---|\n| Temperature | 25 °C |\n\n<script>window.__smartairUnsafe=true</script><img src=x onerror="window.__smartairUnsafe=true">'} />);
+  expect(screen.getByRole('heading',{name:'Executive summary'})).toBeInTheDocument();
+  expect(screen.getByText('Temperature is within this series.')).toBeInTheDocument();
+  expect(screen.getByText('Item one')).toBeInTheDocument();
+  expect(screen.getByRole('table')).toBeInTheDocument();
+  expect(document.querySelector('script')).not.toBeInTheDocument();
+  expect(document.querySelector('[onerror]')).not.toBeInTheDocument();
+  expect(window.__smartairUnsafe).toBeUndefined();
+});
+
+test('PDF report data includes title, period, measurement summary and scientific disclaimer', () => {
+  const data=buildReportPdfData({
+    title:'SmartAir Office report',
+    period:{startAt:'2026-12-14T00:00:00.000Z',endAt:'2026-12-15T00:00:00.000Z'},
+    content:'## Executive summary\n\nMeasured temperatures were stable.',
+    measured:{
+      measured:{temperature:{count:2,minimum:24,maximum:26,average:25}},
+      dataQuality:{readingCount:2,moduleCount:1,missingTimestampCount:0}
+    }
+  });
+  expect(data.title).toBe('SmartAir Office report');
+  expect(data.period.endAt).toContain('2026-12-15');
+  expect(data.measurementSummary[1]).toEqual(['Temperature',2,24,26,25,'°C']);
+  expect(data.content).not.toMatch(/#/);
+  expect(data.disclaimer).toMatch(/uncalibrated/i);
+  expect(data.disclaimer).toMatch(/stable voltage/i);
+});
+
+test('PDF Markdown conversion removes syntax while preserving scientific text', () => {
+  const plain=stripMarkdownForPdf('## Executive summary\n\n**MQ readings are uncalibrated.**\n\n1. Review ventilation');
+  expect(plain).not.toMatch(/#/);
+  expect(plain).not.toMatch(/\*\*/);
+  expect(plain).toContain('MQ readings are uncalibrated.');
+  expect(plain).toContain('Review ventilation');
+});
+
+test('fresh-reading indicator triggers only when reading ID or timestamp changes', () => {
+  expect(getNewReadingModuleIds({
+    'module-1': { id: 'reading-1', timestamp: '2026-12-14T18:00:00.000Z' }
+  }, {
+    'module-1': { id: 'reading-2', timestamp: '2026-12-14T18:02:00.000Z' }
+  })).toEqual(['module-1']);
 });
 
 test('stale device readings are labelled historical rather than current', () => {

@@ -7,7 +7,7 @@ jest.mock('./AuthContext', () => ({
 jest.mock('../services/firebase', () => ({ firebaseConfigured: true }));
 jest.mock('../services/backendApi', () => ({
   createModule: jest.fn(),
-  getDeviceStatusConfig: () => Promise.resolve({ offlineTimeoutMs: 60_000 }),
+  getDeviceStatusConfig: () => Promise.resolve({ offlineTimeoutMs: 360_000 }),
   updateModule: jest.fn()
 }));
 jest.mock('../services/firestoreService', () => ({
@@ -37,7 +37,7 @@ afterEach(() => {
   jest.useRealTimers();
 });
 
-test('a module automatically changes to offline when its timeout expires', async () => {
+test('a module stays online through 360 seconds and changes to offline after it', async () => {
   jest.useFakeTimers().setSystemTime(new Date('2025-01-01T00:00:00.000Z'));
   render(<DataProvider><ModuleStatus /></DataProvider>);
   expect(screen.getByText('online')).toBeInTheDocument();
@@ -46,7 +46,11 @@ test('a module automatically changes to offline when its timeout expires', async
     await Promise.resolve();
   });
   act(() => {
-    jest.advanceTimersByTime(60_001);
+    jest.advanceTimersByTime(360_000);
+  });
+  expect(screen.getByText('online')).toBeInTheDocument();
+  act(() => {
+    jest.advanceTimersByTime(1);
   });
   expect(screen.getByText('offline')).toBeInTheDocument();
 });
